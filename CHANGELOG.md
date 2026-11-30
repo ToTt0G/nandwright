@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.2
+
+- **The online IDE's projects folder works for handing in**: folders named `1`, `2`, … match
+  `01`, `02`, … in `nandwright.zip.projects` and course presets, the zip uses the listed names,
+  and with the KTH EP121U preset the flat folder `3` is zipped into `a/` and `b/`.
+
 ## 0.7.1
 
 - Includes everything from 0.7.0 below, whose release stopped before reaching the Marketplace.

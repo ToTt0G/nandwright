@@ -15,7 +15,9 @@ import {
     isGradeSheetName,
     mergeFolders,
     planZip,
+    intoSubfolders,
     projectFolder,
+    sameFolderName,
     type ProjectFile,
 } from '../../zipFiles';
 import { PRESETS, matchesPattern } from '../../presets';
@@ -50,6 +52,7 @@ test('a folder is found in the project map by name, ignoring case, or by path', 
     assert.deepEqual(findProject(projects, gates, base), {
         key: '1',
         folders: [gates, path.join(base, 'course', 'Adders')],
+        names: ['gates', 'Adders'],
     });
     assert.deepEqual(findProject(projects, path.join(base, 'course', 'adders'), base)?.folders, [
         path.join(base, 'course', 'gates'),
@@ -296,4 +299,113 @@ test('a course preset: its folders, names and hand-in files; the student\'s own 
     assert.equal(none.name, '02');
     assert.deepEqual(rows(none.files), [['Add.hdl', true, ''], ['notes.txt', true, '']]);
     assert.equal(none.missingSheet, undefined);
+});
+
+test('numeric folder names match by value; other names as before', () => {
+    assert.ok(sameFolderName('1', '01'));
+    assert.ok(sameFolderName('001', '1'));
+    assert.ok(sameFolderName('13', '13'));
+    assert.ok(!sameFolderName('1', '10'));
+    assert.ok(!sameFolderName('Project_01', 'Project_1'));
+    assert.ok(sameFolderName('Gates', 'gates'));
+    const root = tree({ 'projects/1/And.hdl': 'a', 'projects/2/Add.hdl': 'b', 'labs/4/Mult.asm': 'm' });
+    const projects = { '1': ['01', '02'], '3': ['labs/04'] };
+    // The listed name that is not on disk is the folder of the same number beside it.
+    assert.deepEqual(findProject(projects, path.join(root, 'projects', '1'), root), {
+        key: '1',
+        folders: [path.join(root, 'projects', '1'), path.join(root, 'projects', '2')],
+        names: ['01', '02'],
+    });
+    assert.equal(findProject(projects, path.join(root, 'projects', '2'), root)?.key, '1');
+    assert.equal(findProject(projects, path.join(root, 'projects', '10'), root), undefined);
+    assert.equal(findProject(projects, path.join(root, 'labs', '4'), root)?.key, '3');
+    assert.equal(projectFolder(path.join(root, 'projects', '2', 'sub'), projects, root), path.join(root, 'projects', '2'));
+    // A missing folder with no numeric twin stays as listed.
+    assert.deepEqual(findProject({ '1': ['01', '07'] }, path.join(root, 'projects', '1'), root)?.folders, [
+        path.join(root, 'projects', '1'),
+        path.join(root, 'projects', '07'),
+    ]);
+});
+
+test('files at the top go into the subfolders the layout names; files in a folder stay', () => {
+    const file = (p: string): ProjectFile => ({ path: p, size: 1, picked: true });
+    const files = [file('Bit.hdl'), file('bit.tst'), file('RAM4K.hdl'), file('Notes.txt'), file('a/PC.hdl'), file('PC.hdl'), file('a/Register.hdl'), file('Register.hdl')];
+    const moved = intoSubfolders(files, { a: ['Bit', 'PC', 'Register'], b: ['RAM4K'] }, '/r/3');
+    assert.deepEqual(
+        files.map((f) => f.path),
+        ['a/Bit.hdl', 'a/bit.tst', 'b/RAM4K.hdl', 'Notes.txt', 'a/PC.hdl', 'PC.hdl', 'a/Register.hdl', 'Register.hdl'],
+    );
+    assert.equal(moved.length, 3);
+    assert.equal(files[0].source, path.join('/r/3', 'Bit.hdl'));
+});
+
+test('the online IDE\'s projects folder zips like the course\'s with the KTH EP121U preset', async () => {
+    const chips = ['Bit', 'Register', 'RAM8', 'RAM64', 'PC', 'RAM512', 'RAM4K', 'RAM16K'];
+    const root = tree({
+        'projects/1/And.hdl': 'a',
+        'projects/1/And.tst': 't',
+        'projects/1/Not.hdl': 'n',
+        'projects/2/Add16.hdl': 'b',
+        'projects/2/Not.hdl': 'n2',
+        'projects/4/mult/Mult.asm': 'm',
+        ...Object.fromEntries(chips.flatMap((chip) => [[`projects/3/${chip}.hdl`, chip], [`projects/3/${chip}.tst`, 't']])),
+    });
+    const places = { root, roots: [root] };
+    const names = { familyName: 'familyname', firstName: 'firstname' };
+    for (const dir of ['1', '2']) {
+        const one = await planZip(path.join(root, 'projects', dir), { preset: kth, names }, places);
+        assert.equal(one.project, '1');
+        assert.equal(one.name, 'Project01-familyname-firstname');
+        assert.equal(one.title, 'Zip project 1 (1, 2)');
+        assert.equal(one.notes[0], "Folders 1 and 2 are treated as 01 and 02 (the online IDE's projects folder).");
+        // Prefixes in the zip use the course's names.
+        assert.deepEqual(rows(one.files), [
+            ['And.hdl', true, '01'],
+            ['And.tst', false, '01 \u00b7 test file from the course'],
+            ['01/Not.hdl', true, '01 \u00b7 under 01/: 02 has the same file'],
+            ['Add16.hdl', true, '02'],
+            ['02/Not.hdl', true, '02 \u00b7 under 02/: 01 has the same file'],
+        ]);
+    }
+    const two = await planZip(path.join(root, 'projects', '3'), { preset: kth, names }, places);
+    assert.equal(two.project, '2');
+    assert.equal(two.name, 'Project02-familyname-firstname');
+    assert.deepEqual(two.notes.slice(0, 2), [
+        "Folder 3 is treated as 03 (the online IDE's projects folder).",
+        "Bit.hdl and 7 more are zipped into a/ and b/ as the course's folder has them.",
+    ]);
+    assert.deepEqual(
+        two.files.filter((f) => f.picked).map((f) => f.path).sort(),
+        ['a/Bit.hdl', 'a/PC.hdl', 'a/RAM64.hdl', 'a/RAM8.hdl', 'a/Register.hdl', 'b/RAM16K.hdl', 'b/RAM4K.hdl', 'b/RAM512.hdl'],
+    );
+    assert.ok(two.files.some((f) => f.path === 'b/RAM4K.tst' && !f.picked));
+    assert.equal(two.files.find((f) => f.path === 'a/Bit.hdl')?.source, path.join(root, 'projects', '3', 'Bit.hdl'));
+    // A subfolder of project 4's web folder zips the project folder.
+    assert.equal(projectFolder(path.join(root, 'projects', '4', 'mult'), kth.projects, root), path.join(root, 'projects', '4'));
+    const three = await planZip(path.join(root, 'projects', '4'), { preset: kth, names }, places);
+    assert.equal(three.project, '3');
+    assert.deepEqual(three.files.filter((f) => f.picked).map((f) => f.path), ['mult/Mult.asm']);
+    // Without a preset or a project map, a folder is zipped on its own.
+    const none = await planZip(path.join(root, 'projects', '3'), { fileName: 'Lab{nn}' }, places);
+    assert.equal(none.name, 'Lab03');
+    assert.deepEqual(none.notes, []);
+    assert.ok(none.files.some((f) => f.path === 'Bit.hdl'));
+});
+
+test('the course\'s folder is zipped as before with the KTH EP121U preset', async () => {
+    const root = tree({
+        'projects/03/a/Bit.hdl': 'c',
+        'projects/03/a/PC.hdl': 'p',
+        'projects/03/b/RAM512.hdl': 'r',
+        'projects/01/Not.hdl': 'n',
+        'projects/02/Not.hdl': 'n2',
+    });
+    const places = { root, roots: [root] };
+    const names = { familyName: 'familyname', firstName: 'firstname' };
+    const two = await planZip(path.join(root, 'projects', '03'), { preset: kth, names }, places);
+    assert.deepEqual(two.files.map((f) => f.path), ['a/Bit.hdl', 'a/PC.hdl', 'b/RAM512.hdl']);
+    assert.ok(two.notes.every((note) => !/treated as|zipped into/.test(note)));
+    const one = await planZip(path.join(root, 'projects', '01'), { preset: kth, names }, places);
+    assert.deepEqual(one.files.map((f) => f.path), ['01/Not.hdl', '02/Not.hdl']);
+    assert.ok(one.notes.every((note) => !/treated as/.test(note)));
 });

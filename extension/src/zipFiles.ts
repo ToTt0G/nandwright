@@ -191,12 +191,49 @@ const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const samePath = (a: string, b: string) => same(path.resolve(a), path.resolve(b));
 
 /**
- * The entry of `nandwright.zip.projects` that names `folder`: its key and
- * the folders it lists, in order. A plain name is a folder next to `folder`
- * (matched ignoring case); a name with `/` is relative to the workspace
- * folder (`base`).
+ * Whether two folder names name the same folder: ignoring case, and numbers
+ * by value, so `1`, `01` and `001` are the same (the online IDE's projects
+ * folder numbers its folders without the leading zero).
  */
-export function findProject(projects: unknown, folder: string, base?: string): { key: string; folders: string[] } | undefined {
+export function sameFolderName(a: string, b: string): boolean {
+    if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
+        return Number.parseInt(a, 10) === Number.parseInt(b, 10);
+    }
+    return same(a, b);
+}
+
+/** Whether two paths are the same folder, its name compared as {@link sameFolderName} does. */
+function sameFolder(a: string, b: string): boolean {
+    return samePath(path.dirname(a), path.dirname(b)) && sameFolderName(path.basename(a), path.basename(b));
+}
+
+/**
+ * A listed folder as it is on disk: `full` if it exists, else a folder
+ * beside it whose name is the same number (`02` for `2`), else `full`.
+ */
+function onDisk(full: string): string {
+    const name = path.basename(full);
+    if (!/^\d+$/.test(name) || fs.existsSync(full)) {
+        return full;
+    }
+    try {
+        const entry = fs
+            .readdirSync(path.dirname(full), { withFileTypes: true })
+            .find((e) => e.isDirectory() && sameFolderName(e.name, name));
+        return entry ? path.join(path.dirname(full), entry.name) : full;
+    } catch {
+        return full;
+    }
+}
+
+/**
+ * The entry of `nandwright.zip.projects` that names `folder`: its key, the
+ * folders it lists, in order, and the name each is listed under. A plain
+ * name is a folder next to `folder` (matched ignoring case, and numbers by
+ * value: `1` is `01`); a name with `/` is relative to the workspace folder
+ * (`base`).
+ */
+export function findProject(projects: unknown, folder: string, base?: string): { key: string; folders: string[]; names: string[] } | undefined {
     if (!projects || typeof projects !== 'object' || Array.isArray(projects)) {
         return undefined;
     }
@@ -205,21 +242,20 @@ export function findProject(projects: unknown, folder: string, base?: string): {
         const names = (Array.isArray(value) ? value : [value]).filter((v): v is string => typeof v === 'string' && v.trim() !== '');
         const resolved = names.map((name) => {
             const trimmed = name.trim();
-            if (/[\\/]/.test(trimmed)) {
-                const full = path.resolve(base ?? parent, trimmed);
-                return { full, matches: samePath(full, folder) };
-            }
-            return { full: path.join(parent, trimmed), matches: same(trimmed, path.basename(folder)) };
+            const full = /[\\/]/.test(trimmed) ? path.resolve(base ?? parent, trimmed) : path.join(parent, trimmed);
+            return { full, name: path.basename(full), matches: sameFolder(full, folder) };
         });
         if (resolved.some((r) => r.matches)) {
             const folders: string[] = [];
+            const listed: string[] = [];
             for (const r of resolved) {
-                const full = r.matches ? folder : r.full;
+                const full = r.matches ? folder : onDisk(r.full);
                 if (!folders.some((f) => samePath(f, full))) {
                     folders.push(full);
+                    listed.push(r.name);
                 }
             }
-            return { key: key.trim(), folders };
+            return { key: key.trim(), folders, names: listed };
         }
     }
     return undefined;
@@ -424,6 +460,38 @@ function placeName(dir: string, places: ZipPlaces): string {
     return dir;
 }
 
+/** "a", "a and b", "a, b and c". */
+function andList(items: string[]): string {
+    return items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
+}
+
+/**
+ * Moves files at the top of the project into the subfolders a preset names
+ * for their stems (`Bit.hdl` into `a/`), as the course's folder has them.
+ * A file already in a folder, or whose new path is taken, stays. Returns the
+ * files moved.
+ */
+export function intoSubfolders(files: ProjectFile[], layout: Record<string, string[]>, root: string): ProjectFile[] {
+    const taken = new Set(files.map((file) => file.path.toLowerCase()));
+    const moved: ProjectFile[] = [];
+    for (const file of files) {
+        if (file.path.includes('/') || file.gradeSheet) {
+            continue;
+        }
+        const stem = file.path.replace(/\.[^.]*$/, '').toLowerCase();
+        const sub = Object.keys(layout).find((name) => layout[name].some((listed) => listed.toLowerCase() === stem));
+        const target = sub === undefined ? undefined : `${sub}/${file.path}`;
+        if (!target || taken.has(target.toLowerCase())) {
+            continue;
+        }
+        file.source ??= path.join(root, file.path);
+        file.path = target;
+        taken.add(target.toLowerCase());
+        moved.push(file);
+    }
+    return moved;
+}
+
 /**
  * Everything Zip Project Files offers for `folder`: the folders of its
  * project (from `nandwright.zip.projects`, else the folder alone), their
@@ -443,6 +511,19 @@ export async function planZip(folder: string, settings: ZipSettings, places: Zip
     if (project && missing.length > 0) {
         notes.push(`Not found: ${missing.map((m) => path.basename(m)).join(', ')} (listed for project ${project.key} in nandwright.zip.projects). Zipping the others.`);
     }
+    // A folder listed as `01` but named `1` on disk keeps the listed name in the zip.
+    const listedName = (dir: string) => {
+        const i = project ? project.folders.indexOf(dir) : -1;
+        const name = path.basename(dir);
+        return i >= 0 && project && project.names[i] !== name && sameFolderName(project.names[i], name) ? project.names[i] : name;
+    };
+    const renamed = folders.filter((dir) => listedName(dir) !== path.basename(dir));
+    if (renamed.length > 0) {
+        const disk = renamed.map((dir) => path.basename(dir));
+        const listed = renamed.map(listedName);
+        const online = disk.every((name, i) => !name.startsWith('0') && listed[i].startsWith('0')) ? " (the online IDE's projects folder)" : '';
+        notes.push(`${renamed.length === 1 ? 'Folder' : 'Folders'} ${andList(disk)} ${renamed.length === 1 ? 'is' : 'are'} treated as ${andList(listed)}${online}.`);
+    }
     const parts = [];
     let bytes = 0;
     let tooLarge = false;
@@ -450,13 +531,15 @@ export async function planZip(folder: string, settings: ZipSettings, places: Zip
         const listed = await projectFiles(dir);
         bytes += listed.bytes;
         tooLarge ||= listed.tooLarge;
-        parts.push({ name: path.basename(dir), root: dir, files: listed.files });
+        parts.push({ name: listedName(dir), root: dir, files: listed.files });
     }
     const files = mergeFolders(parts);
     tooLarge ||= files.length > MAX_FILES || bytes > MAX_BYTES;
 
     const number = project ? (/^\d+$/.test(project.key) ? project.key : folderNumber(project.key)) : folderNumber(folderName);
     const key = number === undefined ? undefined : String(Number.parseInt(number, 10));
+    const layout = preset && key !== undefined ? preset.subfolders?.[key] : undefined;
+    const moved = layout ? intoSubfolders(files, layout, folders[0] ?? folder) : [];
     const handIn = preset && key !== undefined ? preset.handIn[key] : undefined;
     if (handIn) {
         for (const file of files) {
@@ -467,6 +550,13 @@ export async function planZip(folder: string, settings: ZipSettings, places: Zip
             }
             file.picked = asked;
         }
+    }
+    if (moved.length > 0) {
+        const shown = moved.some((file) => file.picked) ? moved.filter((file) => file.picked) : moved;
+        const first = shown[0].path.slice(shown[0].path.indexOf('/') + 1);
+        const into = [...new Set(moved.map((file) => `${file.path.slice(0, file.path.indexOf('/'))}/`))];
+        const more = shown.length > 1 ? ` and ${shown.length - 1} more are` : ' is';
+        notes.push(`${first}${more} zipped into ${andList(into)} as the course's folder has them.`);
     }
     let missingSheet: string | undefined;
     if (number !== undefined && !tooLarge) {

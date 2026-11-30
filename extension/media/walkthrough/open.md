@@ -10,6 +10,8 @@ nand2tetris/
     ...
 ```
 
+The projects folder from the online IDE (`projects/1`, `projects/2`, …) works too.
+
 It does not use the `tools` folder and it does not need Java. The simulators,
 the assembler, the emulators and the Jack compiler are built into the extension.
 

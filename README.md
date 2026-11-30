@@ -231,6 +231,15 @@ for your course, your name and your grade sheets. You can skip any step.
 
 ![The hand-in list for a project of two folders, with the grade sheet](docs/images/hand-in-list.png)
 
+### Using the online IDE's projects folder
+
+The projects folder you download from the online Nand2Tetris IDE names its folders `1`,
+`2`, … instead of `01`, `02`, …. They work the same: in `nandwright.zip.projects`, in a course preset and in the zip's name, a folder
+name that is a number matches the same number with or without leading zeros. Where a
+project's folders go under their own names in the zip, they get the listed name (`01/`).
+With the KTH EP121U preset, the online IDE's folder `3` is flat; its chips are
+zipped into `a/` and `b/` as the course's folder has them. The list notes both.
+
 ## Course presets
 
 A course preset sets the hand-in rules of one course at once. Choose it with
@@ -347,7 +356,8 @@ presses the key the script is waiting for so that the test can finish. Turn off 
 
 It needs desktop VS Code. It is tested with the classic course distribution; the newer
 project files use the same languages, but they have not been run through the conformance
-harness.
+harness. The online IDE's projects folder (folders `1`, `2`, …) works for handing in too:
+see [Using the online IDE's projects folder](#using-the-online-ides-projects-folder).
 
 ### Does it include solutions to the projects?
 

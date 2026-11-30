@@ -20,6 +20,12 @@ export interface CoursePreset {
      * listed but not ticked. A project without patterns ticks as without a preset.
      */
     handIn: Record<string, string[]>;
+    /**
+     * For each project, subfolders and the file stems that belong in them.
+     * A listed file at the top of the project's folder is zipped into its
+     * subfolder, so a flat folder (the online IDE's) zips like the course's.
+     */
+    subfolders?: Record<string, Record<string, string[]>>;
 }
 
 const PY = (...names: string[]) => names.map((name) => `**/${name}`);
@@ -29,7 +35,8 @@ export const PRESETS: CoursePreset[] = [
         id: 'kth-ep121u',
         label: 'KTH EP121U',
         // Projects 1 to 4 are the book's folders 01 to 05; projects 5 to 10
-        // are the course's own folders, named as its zips unpack.
+        // are the course's own folders, named as its zips unpack. The online
+        // IDE's folders 1 to 5 match 01 to 05 (see `sameFolderName`).
         projects: {
             '1': ['01', '02'],
             '2': ['03'],
@@ -55,6 +62,10 @@ export const PRESETS: CoursePreset[] = [
             '8': PY('List.jack', 'CompilationEngine.py'),
             '9': ['CompilationEngine.py'],
             '10': ['Memory.jack', 'MemoryWasteful.jack'],
+        },
+        // The book's folder 03 has a/ and b/; the online IDE's 3 is flat.
+        subfolders: {
+            '2': { a: ['Bit', 'Register', 'RAM8', 'RAM64', 'PC'], b: ['RAM512', 'RAM4K', 'RAM16K'] },
         },
     },
 ];
