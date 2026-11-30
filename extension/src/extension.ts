@@ -21,7 +21,7 @@ import { Runtime, crashWorkerForTests } from './runtime/client';
 import { ScriptResult, TestExplorer, rankScriptsForFile, scriptsForFile, textOf } from './testing';
 import { compareFilesForScript, hasReferenceSource, primaryScriptTarget } from './testLinks';
 import { addedFiles, handInFolder, planZip, projectFiles, writeProjectZip, zipPlaces, zipProject, zipSettings } from './zipProject';
-import { SetupUi, offerSetup, runSetup, setupPlaces, vscodeSetupUi } from './setup';
+import { SetupUi, offerSetup, runSetup, setupPlaces, vscodeSetupUi, watchForStar } from './setup';
 
 const LANGUAGES = ['hdl', 'tst', 'cmp', 'hack-asm', 'hack', 'vm', 'jack'];
 const BUILTIN_SCHEME = 'n2t-builtin';
@@ -698,12 +698,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<Nandwr
     void tests.discover();
 
     // Greet a new user once with the walkthrough.
+    let welcomedNow = false;
     if (!context.globalState.get('welcomed') && context.extensionMode === vscode.ExtensionMode.Production) {
+        welcomedNow = true;
         void context.globalState.update('welcomed', true);
         void vscode.commands.executeCommand('nandwright.getStarted');
     }
 
     const offerShown = offerSetup(context);
+    // Never in the session that showed the setup or the walkthrough.
+    context.subscriptions.push(watchForStar(context, tests.onDidFinishScript, offerShown || welcomedNow));
 
     return {
         tests,

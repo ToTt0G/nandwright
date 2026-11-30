@@ -5,7 +5,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { confirmReplace, SPREADSHEETS } from './gradeSheets';
-import { OFFER_KEY, OfferState, afterAnswer, shouldOffer } from './offer';
+import { OFFER_KEY, OfferState, STAR_KEY, StarAnswer, StarState, afterAnswer, afterStarAnswer, markFirstSeen, recordPass, shouldAskStar, shouldOffer } from './offer';
 import { PRESETS, presetFor } from './presets';
 import { ZipPlaces, copyGradeSheets, gradeSheetHome, isGradeSheetFolderName } from './zipFiles';
 
@@ -250,4 +250,48 @@ export function offerSetup(context: vscode.ExtensionContext): boolean {
         }
     })();
     return true;
+}
+
+const STAR_URL = 'https://github.com/ToTt0G/nandwright';
+
+/**
+ * Asks for a star on GitHub, right after a test passes once the student has
+ * passed enough of them. At most twice, never in the session that showed the
+ * setup, and only one prompt per session. Returns what to listen with.
+ */
+export function watchForStar(
+    context: vscode.ExtensionContext,
+    finished: vscode.Event<{ outcome: { kind: string } }>,
+    setupShown: boolean,
+): vscode.Disposable {
+    const testing = process.env.NANDWRIGHT_TEST_WORKSPACE || process.env.NANDWRIGHT_SCREENSHOTS || context.extensionMode === vscode.ExtensionMode.Test;
+    if (testing) {
+        return new vscode.Disposable(() => {});
+    }
+    const read = (): StarState | undefined => context.globalState.get<StarState>(STAR_KEY);
+    void context.globalState.update(STAR_KEY, markFirstSeen(read(), Date.now()));
+    let asking = false;
+    return finished(async (result) => {
+        if (result.outcome.kind !== 'passed') {
+            return;
+        }
+        const now = Date.now();
+        const state = recordPass(read(), now);
+        await context.globalState.update(STAR_KEY, state);
+        if (asking || setupShown || !vscode.workspace.getConfiguration('nandwright').get<boolean>('starPrompt.enabled', true) || !shouldAskStar(state, now)) {
+            return;
+        }
+        asking = true;
+        const answer = await vscode.window.showInformationMessage(
+            'Enjoying Nandwright? A star on GitHub helps other students find it.',
+            'Star on GitHub',
+            'Maybe Later',
+            "Don't Ask Again",
+        );
+        const kind: StarAnswer = answer === 'Star on GitHub' ? 'starred' : answer === "Don't Ask Again" ? 'never' : 'later';
+        await context.globalState.update(STAR_KEY, afterStarAnswer(read(), kind, Date.now()));
+        if (kind === 'starred') {
+            await vscode.env.openExternal(vscode.Uri.parse(STAR_URL));
+        }
+    });
 }

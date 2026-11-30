@@ -464,40 +464,39 @@ impl VmSession {
             "vm.reset" => {
                 // Read (and for Jack, compile) the program again.
                 let key = self.vm.key();
-                let (vm, files, from_jack) = if let Some((build_from_source, prefer_sources)) =
-                    &self.reload_from_test
-                {
-                    let dir = if path::has_extension(&self.target, "vm") {
-                        path::dir(&self.target)
+                let (vm, files, from_jack) =
+                    if let Some((build_from_source, prefer_sources)) = &self.reload_from_test {
+                        let dir = if path::has_extension(&self.target, "vm") {
+                            path::dir(&self.target)
+                        } else {
+                            self.target.as_str()
+                        };
+                        let files_cfg = Files {
+                            host: &self.host,
+                            dir,
+                            build_from_source: *build_from_source,
+                            prefer_sources,
+                            ignore_case: self.ignore_case,
+                        };
+                        let mut fresh = VmMachine::new();
+                        fresh.load_path(&files_cfg, &self.target)?;
+                        let parts = fresh
+                            .into_parts()
+                            .ok_or("the program could not be reloaded")?;
+                        let loaded_files = parts
+                            .files
+                            .into_iter()
+                            .map(|f| LoadedFile {
+                                stem: f.stem,
+                                source_path: f.source_path,
+                                vm_lines: f.vm_lines,
+                                jack_lines: f.jack_lines,
+                            })
+                            .collect();
+                        (*parts.vm, loaded_files, parts.from_jack)
                     } else {
-                        self.target.as_str()
+                        load(&self.host, &self.target, self.ignore_case)?
                     };
-                    let files_cfg = Files {
-                        host: &self.host,
-                        dir,
-                        build_from_source: *build_from_source,
-                        prefer_sources,
-                        ignore_case: self.ignore_case,
-                    };
-                    let mut fresh = VmMachine::new();
-                    fresh.load_path(&files_cfg, &self.target)?;
-                    let parts = fresh
-                        .into_parts()
-                        .ok_or("the program could not be reloaded")?;
-                    let loaded_files = parts
-                        .files
-                        .into_iter()
-                        .map(|f| LoadedFile {
-                            stem: f.stem,
-                            source_path: f.source_path,
-                            vm_lines: f.vm_lines,
-                            jack_lines: f.jack_lines,
-                        })
-                        .collect();
-                    (*parts.vm, loaded_files, parts.from_jack)
-                } else {
-                    load(&self.host, &self.target, self.ignore_case)?
-                };
                 *self.vm = vm;
                 self.files = files;
                 self.from_jack = from_jack;

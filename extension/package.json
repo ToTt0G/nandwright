@@ -2,7 +2,7 @@
   "name": "nandwright",
   "displayName": "Nandwright: Nand2Tetris IDE (HDL, Hack Assembly, VM, Jack)",
   "description": "Run, test and debug every Nand2Tetris project inside VS Code: hardware simulator and live circuit diagrams for HDL chips, test scripts (.tst) in the Testing view, Hack assembler and CPU emulator, VM emulator, Jack compiler, screen and keyboard. No Java, nothing else to install.",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "publisher": "nandwright",
   "license": "MPL-2.0",
   "icon": "media/icon.png",
@@ -255,6 +255,11 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Open chip simulators and circuit diagrams follow the active `.hdl` file. The Hack computer and VM emulator follow the active `.asm`, `.hack`, `.vm` or `.jack` file. Turn this off to keep separate panels fixed to the files they were opened for."
+        },
+        "nandwright.starPrompt.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Occasionally ask whether you'd like to star Nandwright on GitHub. Asked at most twice, only after you have passed several tests."
         },
         "nandwright.test.pressKeys": {
           "type": "boolean",

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.1
+
+- Includes everything from 0.7.0 below, whose release stopped before reaching the Marketplace.
+- **An optional request for a GitHub star**: after you have passed at least 10 test scripts on
+  3 different days, and at least a week after you first used Nandwright, a single ordinary
+  notification asks whether you'd like to star the project on GitHub. It appears right after a
+  passing test, never in the same session as the setup offer or the walkthrough, and is asked at
+  most twice (**Maybe Later** asks again no sooner than 30 days later). **Star on GitHub** or
+  **Don't Ask Again** ends it for good, and the `nandwright.starPrompt.enabled` setting turns it off.
+
 ## 0.7.0
 
 - **Inspect failing test rows live in the Hack computer and VM emulator**:
