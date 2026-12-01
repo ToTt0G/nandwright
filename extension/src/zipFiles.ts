@@ -232,8 +232,35 @@ function onDisk(full: string): string {
  * name is a folder next to `folder` (matched ignoring case, and numbers by
  * value: `1` is `01`); a name with `/` is relative to the workspace folder
  * (`base`).
+ *
+ * When no entry names it, `alternatives` (a course preset's, see
+ * {@link CoursePreset.alternatives}) is tried the same way, one folder at a
+ * time: a match is that project with that folder alone, and `alternative`
+ * is set.
  */
-export function findProject(projects: unknown, folder: string, base?: string): { key: string; folders: string[]; names: string[] } | undefined {
+export function findProject(
+    projects: unknown,
+    folder: string,
+    base?: string,
+    alternatives?: Record<string, string[]>,
+): { key: string; folders: string[]; names: string[]; alternative?: true } | undefined {
+    const found = findListed(projects, folder, base);
+    if (found || !alternatives) {
+        return found;
+    }
+    for (const [key, names] of Object.entries(alternatives)) {
+        for (const name of names) {
+            const hit = findListed({ [key]: [name] }, folder, base);
+            if (hit) {
+                return { ...hit, alternative: true };
+            }
+        }
+    }
+    return undefined;
+}
+
+/** {@link findProject} without the alternatives. */
+function findListed(projects: unknown, folder: string, base?: string): { key: string; folders: string[]; names: string[] } | undefined {
     if (!projects || typeof projects !== 'object' || Array.isArray(projects)) {
         return undefined;
     }
@@ -493,6 +520,14 @@ export function intoSubfolders(files: ProjectFile[], layout: Record<string, stri
 }
 
 /**
+ * The course preset's alternative folders, unless the student's own
+ * `nandwright.zip.projects` replaces the preset's projects.
+ */
+export function presetAlternatives(settings: Pick<ZipSettings, 'projects' | 'preset'>): Record<string, string[]> | undefined {
+    return settings.projects === undefined || settings.projects === null ? settings.preset?.alternatives : undefined;
+}
+
+/**
  * Everything Zip Project Files offers for `folder`: the folders of its
  * project (from `nandwright.zip.projects`, else the folder alone), their
  * files, the project's grade sheet, the zip's name and notes.
@@ -500,7 +535,7 @@ export function intoSubfolders(files: ProjectFile[], layout: Record<string, stri
 export async function planZip(folder: string, settings: ZipSettings, places: ZipPlaces): Promise<ZipPlan> {
     const folderName = path.basename(folder);
     const preset = settings.preset;
-    const project = findProject(settings.projects ?? preset?.projects, folder, places.root);
+    const project = findProject(settings.projects ?? preset?.projects, folder, places.root, presetAlternatives(settings));
     const notes: string[] = [];
     const folders: string[] = [];
     const missing: string[] = [];
@@ -518,7 +553,16 @@ export async function planZip(folder: string, settings: ZipSettings, places: Zip
         return i >= 0 && project && project.names[i] !== name && sameFolderName(project.names[i], name) ? project.names[i] : name;
     };
     const renamed = folders.filter((dir) => listedName(dir) !== path.basename(dir));
-    if (renamed.length > 0) {
+    if (project?.alternative) {
+        const listed = project.names[0];
+        const online = !folderName.startsWith('0') && listed.startsWith('0');
+        const book = listed === folderName
+            ? "the book's folder for it"
+            : online
+              ? `the book's folder ${listed}, in the online IDE's projects folder`
+              : `the book's folder ${listed}`;
+        notes.push(`Folder ${folderName} is treated as project ${project.key} (${book}).`);
+    } else if (renamed.length > 0) {
         const disk = renamed.map((dir) => path.basename(dir));
         const listed = renamed.map(listedName);
         const online = disk.every((name, i) => !name.startsWith('0') && listed[i].startsWith('0')) ? " (the online IDE's projects folder)" : '';
@@ -616,12 +660,21 @@ export async function planZip(folder: string, settings: ZipSettings, places: Zip
 /**
  * The folder to zip for `dir`: the nearest folder at or above it (up to the
  * workspace folder) that `projects` lists, so zipping `03/a` zips project
- * folder `03`; `dir` itself when none is listed.
+ * folder `03`; else the nearest that `alternatives` lists, so a book folder
+ * inside a listed course folder never wins over it; `dir` itself when none is.
  */
-export function projectFolder(dir: string, projects: unknown, root?: string): string {
+export function projectFolder(dir: string, projects: unknown, root?: string, alternatives?: Record<string, string[]>): string {
+    return (
+        nearestProjectFolder(dir, root, (current) => findProject(projects, current, root) !== undefined) ??
+        (alternatives ? nearestProjectFolder(dir, root, (current) => findProject(projects, current, root, alternatives) !== undefined) : undefined) ??
+        dir
+    );
+}
+
+function nearestProjectFolder(dir: string, root: string | undefined, isProject: (folder: string) => boolean): string | undefined {
     let current = dir;
     for (let depth = 0; depth < 8; depth++) {
-        if (findProject(projects, current, root)) {
+        if (isProject(current)) {
             return current;
         }
         const parent = path.dirname(current);
@@ -630,5 +683,5 @@ export function projectFolder(dir: string, projects: unknown, root?: string): st
         }
         current = parent;
     }
-    return dir;
+    return undefined;
 }

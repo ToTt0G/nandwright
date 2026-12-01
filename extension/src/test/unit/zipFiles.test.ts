@@ -409,3 +409,69 @@ test('the course\'s folder is zipped as before with the KTH EP121U preset', asyn
     assert.deepEqual(one.files.map((f) => f.path), ['01/Not.hdl', '02/Not.hdl']);
     assert.ok(one.notes.every((note) => !/treated as/.test(note)));
 });
+
+test('the book\'s folders 06, 07 and 08 hand in as KTH EP121U projects 5, 6 and 7', async () => {
+    const hasm = ['hasm.py', 'hasmParser.py', 'hasmCode.py', 'hasmSymbols.py', 'hasmError.py'];
+    const hvm = ['hvm.py', 'hvmCodeWriter.py', 'hvmCommands.py', 'hvmParser.py'];
+    const root = tree({
+        ...Object.fromEntries(hasm.flatMap((file) => [[`projects/06/${file}`, 'a'], [`web/6/${file}`, 'a'], [`projects/Project_05/${file}`, 'a']])),
+        'projects/06/Add.asm': 'add',
+        'projects/06/Add.hack': 'h',
+        ...Object.fromEntries(hvm.flatMap((file) => [[`projects/07/${file}`, 'v'], [`projects/08/${file}`, 'v'], [`course/Project_06/${file}`, 'v']])),
+        'course/Project_06/08/Test.vm': 't',
+        'local/006/hasm.py': 'a',
+        'projects/05/CPU.hdl': 'c',
+        'grade-sheets/Project4.xlsx': 's4',
+        'grade-sheets/Project5.xlsx': 's5',
+        'grade-sheets/Project6.xlsx': 's6',
+        'grade-sheets/Project7.xlsx': 's7',
+    });
+    const places = { root, roots: [root] };
+    const names = { familyName: 'familyname', firstName: 'firstname' };
+    const sheets = { preset: kth, names, gradeSheetFolder: 'grade-sheets' };
+    const picked = (plan: { files: ProjectFile[] }) => plan.files.filter((f) => f.picked).map((f) => f.path).sort();
+    for (const dir of [path.join('projects', '06'), path.join('web', '6')]) {
+        const five = await planZip(path.join(root, dir), sheets, places);
+        assert.equal(five.name, 'Project05-familyname-firstname');
+        assert.equal(five.number, '5');
+        assert.equal(five.project, '5');
+        assert.deepEqual(five.folders, [path.join(root, dir)]);
+        assert.equal(five.title, `Zip project 5 (${path.basename(dir)})`);
+        assert.deepEqual(picked(five), ['Project5.xlsx', ...hasm].sort());
+        assert.ok(!five.files.some((f) => f.path === 'Project6.xlsx'));
+        assert.equal(five.missingSheet, undefined);
+    }
+    const book = await planZip(path.join(root, 'projects', '06'), sheets, places);
+    assert.equal(book.notes[0], "Folder 06 is treated as project 5 (the book's folder for it).");
+    const online = await planZip(path.join(root, 'web', '6'), sheets, places);
+    assert.equal(online.notes[0], "Folder 6 is treated as project 5 (the book's folder 06, in the online IDE's projects folder).");
+    // A subfolder zips the book's folder.
+    assert.equal(projectFolder(path.join(root, 'web', '6', 'sub'), kth.projects, root, kth.alternatives), path.join(root, 'web', '6'));
+    const six = await planZip(path.join(root, 'projects', '07'), sheets, places);
+    assert.equal(six.name, 'Project06-familyname-firstname');
+    assert.deepEqual(picked(six), ['Project6.xlsx', ...hvm].sort());
+    const seven = await planZip(path.join(root, 'projects', '08'), sheets, places);
+    assert.equal(seven.name, 'Project07-familyname-firstname');
+    assert.deepEqual(picked(seven), ['Project7.xlsx', ...hvm].sort());
+    // A book folder's number written another way is not called the online IDE's.
+    const padded = await planZip(path.join(root, 'local', '006'), sheets, places);
+    assert.equal(padded.project, '5');
+    assert.equal(padded.notes[0], "Folder 006 is treated as project 5 (the book's folder 06).");
+    // A book-numbered folder inside a course folder zips the course folder.
+    assert.equal(
+        projectFolder(path.join(root, 'course', 'Project_06', '08'), kth.projects, root, kth.alternatives),
+        path.join(root, 'course', 'Project_06'),
+    );
+    // The course's folder still works, and the book's 05 is still project 4.
+    const course = await planZip(path.join(root, 'projects', 'Project_05'), sheets, places);
+    assert.equal(course.name, 'Project05-familyname-firstname');
+    assert.deepEqual(picked(course), ['Project5.xlsx', ...hasm].sort());
+    assert.ok(course.notes.every((note) => !/treated as/.test(note)));
+    const four = await planZip(path.join(root, 'projects', '05'), sheets, places);
+    assert.equal(four.name, 'Project04-familyname-firstname');
+    assert.deepEqual(picked(four), ['CPU.hdl', 'Project4.xlsx']);
+    // The student's own project map replaces the preset's, alternatives too.
+    const own = await planZip(path.join(root, 'projects', '06'), { ...sheets, projects: { '1': ['01'] } }, places);
+    assert.equal(own.project, undefined);
+    assert.equal(own.name, 'Project06-familyname-firstname');
+});

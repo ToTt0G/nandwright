@@ -15,6 +15,7 @@ import {
     gradeSheetDescription,
     planZip,
     projectFiles,
+    presetAlternatives,
     projectFolder,
     writeProjectZip,
 } from './zipFiles';
@@ -72,7 +73,7 @@ export function zipPlaces(folder: string): ZipPlaces {
 /** The folder to zip for a folder: the project folder above it if the project map lists one. */
 export function handInFolder(folder: string): string {
     const settings = zipSettings(folder);
-    return projectFolder(folder, settings.projects ?? settings.preset?.projects, zipPlaces(folder).root);
+    return projectFolder(folder, settings.projects ?? settings.preset?.projects, zipPlaces(folder).root, presetAlternatives(settings));
 }
 
 const NAME_LABELS: Record<keyof StudentName, string> = { familyName: 'family name', firstName: 'first name' };

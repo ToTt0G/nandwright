@@ -247,8 +247,9 @@ A course preset sets the hand-in rules of one course at once. Choose it with
 nothing course-specific is on. A setting you set yourself wins over the preset.
 
 - **KTH EP121U** (Computer Science): projects 1 to 4 are the book's folders `01` and `02`
-  (together), `03`, `04` and `05`. Projects 5 to 10 are the course's own folders. Zips are
-  named `Project01-familyname-firstname.zip`, and `project09-familyname-firstname.zip` for
+  (together), `03`, `04` and `05`. Projects 5 to 10 are the course's own folders; for 5, 6
+  and 7 the book's `06`, `07` and `08` work too. Zips are named
+  `Project01-familyname-firstname.zip`, and `project09-familyname-firstname.zip` for
   project 9. Only the files the course asks for are ticked: the `.hdl` files, the `.asm`
   files, or the named Python and Jack files. The project's grade sheet is added.
 

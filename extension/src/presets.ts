@@ -10,6 +10,13 @@ export interface CoursePreset {
     label: string;
     /** `nandwright.zip.projects`: the folders of each project, as the course numbers them. */
     projects: Record<string, string[]>;
+    /**
+     * Other folders that are a project on their own (the book's folder for a
+     * course project), tried when no `projects` entry names the folder. Each
+     * is zipped instead of the project's folders, never together with them.
+     * Not used when the student sets `nandwright.zip.projects`.
+     */
+    alternatives?: Record<string, string[]>;
     /** `nandwright.zip.fileName` for every project, unless `fileNames` has one for it. */
     fileName: string;
     /** Zip names that differ for some projects. */
@@ -49,6 +56,9 @@ export const PRESETS: CoursePreset[] = [
             '9': ['project9-pre'],
             '10': ['Project_10'],
         },
+        // Projects 5 to 7 are the book's 06 to 08 (online IDE: 6 to 8), so
+        // a student working in the book's folder hands in from there.
+        alternatives: { '5': ['06'], '6': ['07'], '7': ['08'] },
         fileName: 'Project{nn}-{familyname}-{firstname}',
         fileNames: { '9': 'project{nn}-{familyname}-{firstname}' },
         handIn: {

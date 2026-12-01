@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.3
+
+- **The book's folders 06, 07 and 08 hand in as KTH EP121U projects 5, 6 and 7**: a student
+  working in the book's folder (or the online IDE's `6`, `7`, `8`) instead of the course's
+  `Project_05` to `Project_07` now gets the right zip name, the right files ticked and the
+  right grade sheet. Before, `06` was zipped as project 6.
+
 ## 0.7.2
 
 - **The online IDE's projects folder works for handing in**: folders named `1`, `2`, … match
