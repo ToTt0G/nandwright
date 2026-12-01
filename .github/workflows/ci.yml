@@ -5,9 +5,21 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  # The release workflow runs all of this for the tagged commit and releases
-  # the VSIX these jobs built and tested.
+    inputs:
+      platforms:
+        description: "'all', or 'no-macos' to leave out macOS"
+        type: choice
+        options: [all, no-macos]
+        default: all
+  # The release workflow runs all of this when no CI run of the push to main
+  # has tested the tagged commit, and releases the VSIX these jobs built and
+  # tested.
   workflow_call:
+    inputs:
+      platforms:
+        description: "'all', or 'no-macos' to leave out macOS, which a release does not wait for"
+        type: string
+        default: all
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -15,37 +27,102 @@ concurrency:
 
 permissions:
   contents: read
+  # The test jobs wait for the VSIX by asking for this run's artifacts.
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
+  # No debug info in test builds: nobody attaches a debugger here, and the
+  # builds and their caches are much smaller and quicker without it.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
+# The longest path decides how long CI takes, so nothing waits that need not:
+# the test jobs start at once with the VSIX build, get everything else ready
+# while it builds, and pick the VSIX up as soon as it is uploaded. macOS runs
+# the engine and the extension in one job, so a run needs only one of the
+# scarce macOS runners; Windows, whose runners are plentiful, tests the
+# engine in a job of its own.
 jobs:
-  # The engine, natively, on every platform: this is where a path or
-  # line-ending assumption that only holds on Linux shows up.
+  # Format, lint, the engine's tests and the course-material check, on Linux.
   engine:
-    name: Engine (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+    name: Engine (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: No course material in the repository
+        run: python3 scripts/check-no-course-material.py
+      - name: Rust version
+        id: rust
+        shell: bash
+        # The sources by path, mode and content (hashFiles alone misses a renamed file).
+        run: |
+          echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+          echo "sources=$(git ls-files -s Cargo.toml Cargo.lock crates tests | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+      # The same sources with the same Rust give the same result: what passed
+      # once is not checked again.
+      - name: Passed before, with this Rust and these sources
+        id: passed
+        uses: actions/cache/restore@v4
         with:
-          components: rustfmt, clippy
+          path: .engine-passed
+          key: engine-checks-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ steps.rust.outputs.sources }}
       - uses: Swatinem/rust-cache@v2
+        if: steps.passed.outputs.cache-hit != 'true'
       - name: Format
-        if: matrix.os == 'ubuntu-latest'
+        if: steps.passed.outputs.cache-hit != 'true'
         run: cargo fmt --all --check
       - name: Lint
-        if: matrix.os == 'ubuntu-latest'
+        if: steps.passed.outputs.cache-hit != 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
+        if: steps.passed.outputs.cache-hit != 'true'
         run: cargo test --workspace
-      - name: No course material in the repository
-        if: matrix.os == 'ubuntu-latest'
-        run: python3 scripts/check-no-course-material.py
+      - name: Remember that these passed
+        if: steps.passed.outputs.cache-hit != 'true'
+        shell: bash
+        run: echo passed > .engine-passed
+      - uses: actions/cache/save@v4
+        if: steps.passed.outputs.cache-hit != 'true'
+        with:
+          path: .engine-passed
+          key: ${{ steps.passed.outputs.cache-primary-key }}
+
+  # The engine natively on Windows: this is where a path or line-ending
+  # assumption that only holds on Linux shows up. (macOS: in its test job.)
+  engine-windows:
+    name: Engine (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust version
+        id: rust
+        shell: bash
+        # The sources by path, mode and content (hashFiles alone misses a renamed file).
+        run: |
+          echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+          echo "sources=$(git ls-files -s Cargo.toml Cargo.lock crates tests | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+      # The same sources with the same Rust give the same result: what passed
+      # once is not checked again.
+      - name: Passed before, with this Rust and these sources
+        id: passed
+        uses: actions/cache/restore@v4
+        with:
+          path: .engine-passed
+          key: engine-tests-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ steps.rust.outputs.sources }}
+      - uses: Swatinem/rust-cache@v2
+        if: steps.passed.outputs.cache-hit != 'true'
+      - name: Test
+        if: steps.passed.outputs.cache-hit != 'true'
+        run: cargo test --workspace
+      - name: Remember that these passed
+        if: steps.passed.outputs.cache-hit != 'true'
+        shell: bash
+        run: echo passed > .engine-passed
+      - uses: actions/cache/save@v4
+        if: steps.passed.outputs.cache-hit != 'true'
+        with:
+          path: .engine-passed
+          key: ${{ steps.passed.outputs.cache-primary-key }}
 
   # One VSIX, built once. Every platform below tests these same bytes.
   vsix:
@@ -53,20 +130,55 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # The engine only changes when its Rust does: the same source and the
+      # same compiler give the same engine.wasm, so a build is reused.
+      - name: Rust version
+        id: rust
+        # The engine's sources and its build script, by path, mode and content.
+        run: |
+          echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+          echo "sources=$(git ls-files -s Cargo.toml Cargo.lock ':(glob)crates/*/Cargo.toml' ':(glob)crates/*/src/**' extension/scripts/build-wasm.mjs | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+      - name: The engine, if this Rust was built before
+        id: wasm
+        uses: actions/cache@v4
         with:
-          targets: wasm32-unknown-unknown
+          path: extension/dist/engine.wasm
+          key: engine-wasm-${{ steps.rust.outputs.version }}-${{ steps.rust.outputs.sources }}
       - uses: Swatinem/rust-cache@v2
+        if: steps.wasm.outputs.cache-hit != 'true'
+      # In the background, beside the Node setup below.
+      - name: Start building the engine
+        id: wasm-start
+        if: steps.wasm.outputs.cache-hit != 'true'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          nohup bash -c 'node extension/scripts/build-wasm.mjs > "$RUNNER_TEMP/wasm.log" 2>&1; echo $? > "$RUNNER_TEMP/wasm.exit"' < /dev/null > /dev/null 2>&1 &
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: extension/package-lock.json
-      - run: npm ci
+      # The lockfile and package.json's dependencies: a dependency missing from
+      # the lockfile misses the cache, and npm ci then fails as it should.
+      - name: Dependencies
+        id: deps
+        shell: bash
+        run: echo "hash=$(node -p "const p = require('./extension/package.json'); JSON.stringify([p.dependencies, p.devDependencies, p.optionalDependencies, p.peerDependencies, p.overrides, p.engines])" | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+      - name: The node_modules of this lockfile
+        id: modules
+        uses: actions/cache@v4
+        with:
+          path: extension/node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('extension/package-lock.json') }}-${{ steps.deps.outputs.hash }}
+      - if: steps.modules.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund
         working-directory: extension
-      - run: npm run typecheck
-        working-directory: extension
-      - run: npm run package
+      - name: Build the engine
+        if: steps.wasm-start.outcome == 'success'
+        timeout-minutes: 20
+        run: |
+          while [ ! -f "$RUNNER_TEMP/wasm.exit" ]; do sleep 1; done
+          cat "$RUNNER_TEMP/wasm.log"
+          exit "$(cat "$RUNNER_TEMP/wasm.exit")"
+      - run: npm run package -- --skip-wasm
         working-directory: extension
       - uses: actions/upload-artifact@v4
         with:
@@ -75,37 +187,138 @@ jobs:
             dist/*.vsix
             extension/dist/engine.wasm
           if-no-files-found: error
+          compression-level: 0
+      # After the upload: the test jobs are waiting for the VSIX, not for this.
+      - run: npm run typecheck
+        working-directory: extension
 
-  # The VSIX installed into a real VS Code on Linux, Windows and macOS.
-  extension:
-    name: Extension (${{ matrix.os }})
-    needs: vsix
+  # The VSIX installed into a real VS Code on Linux, Windows and macOS, and
+  # on macOS the engine natively as well.
+  test:
+    name: Test (${{ matrix.os }}${{ matrix.shard && format(', {0}', matrix.shard) || '' }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # The integration tests run in shares side by side: three on Windows,
+        # the slowest, two on Linux. macOS runs on every push and shows on
+        # the run, but a release does not wait for it: GitHub's macOS runners
+        # can be queued for a long time.
+        include: ${{ fromJSON(inputs.platforms == 'no-macos'
+          && '[{"os":"ubuntu-latest","shard":"1/2"},{"os":"ubuntu-latest","shard":"2/2"},{"os":"windows-latest","shard":"1/3"},{"os":"windows-latest","shard":"2/3"},{"os":"windows-latest","shard":"3/3"}]'
+          || '[{"os":"ubuntu-latest","shard":"1/2"},{"os":"ubuntu-latest","shard":"2/2"},{"os":"windows-latest","shard":"1/3"},{"os":"windows-latest","shard":"2/3"},{"os":"windows-latest","shard":"3/3"},{"os":"macos-latest"}]') }}
     steps:
       - uses: actions/checkout@v4
+      - name: Rust version
+        if: runner.os == 'macOS'
+        id: rust
+        shell: bash
+        # The sources by path, mode and content (hashFiles alone misses a renamed file).
+        run: |
+          echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+          echo "sources=$(git ls-files -s Cargo.toml Cargo.lock crates tests | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+      # The same sources with the same Rust give the same result: what passed
+      # once is not checked again.
+      - name: Passed before, with this Rust and these sources
+        if: runner.os == 'macOS'
+        id: passed
+        uses: actions/cache/restore@v4
+        with:
+          path: .engine-passed
+          key: engine-tests-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ steps.rust.outputs.sources }}
+      - uses: Swatinem/rust-cache@v2
+        if: runner.os == 'macOS' && steps.passed.outputs.cache-hit != 'true'
+      # In the background, beside everything below; "Engine tests" at the end
+      # waits for it and reports it.
+      - name: Start the engine tests
+        id: engine-start
+        if: runner.os == 'macOS' && steps.passed.outputs.cache-hit != 'true'
+        run: |
+          nohup bash -c 'cargo test --workspace > "$RUNNER_TEMP/engine.log" 2>&1; echo $? > "$RUNNER_TEMP/engine.exit"' < /dev/null > /dev/null 2>&1 &
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: extension/package-lock.json
+      # The lockfile and package.json's dependencies: a dependency missing from
+      # the lockfile misses the cache, and npm ci then fails as it should.
+      - name: Dependencies
+        id: deps
+        shell: bash
+        run: echo "hash=$(node -p "const p = require('./extension/package.json'); JSON.stringify([p.dependencies, p.devDependencies, p.optionalDependencies, p.peerDependencies, p.overrides, p.engines])" | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+      - name: The node_modules of this lockfile
+        id: modules
+        uses: actions/cache@v4
+        with:
+          path: extension/node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('extension/package-lock.json') }}-${{ steps.deps.outputs.hash }}
+      - if: steps.modules.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund
+        working-directory: extension
+      # VS Code itself, kept per version: unpacking a cache is quicker than
+      # downloading it again.
+      - name: VS Code version
+        id: vscode
+        shell: bash
+        run: echo "version=$(curl -fsS https://update.code.visualstudio.com/api/releases/stable | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8"))[0]')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: extension/.vscode-test
+          key: vscode-${{ runner.os }}-${{ runner.arch }}-${{ steps.vscode.outputs.version }}
+      - name: Download VS Code
+        run: node -e "require('@vscode/test-electron').downloadAndUnzipVSCode('stable').catch((e) => { console.error(e); process.exit(1); })"
+        working-directory: extension
+      - name: Wait for the VSIX
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          for _ in $(seq 1 270); do
+            if gh api "$api/artifacts" -q '.artifacts[].name' 2>/dev/null | grep -qx vsix; then
+              exit 0
+            fi
+            if gh api "$api/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+                -q '.jobs[] | select(.name | endswith("Build the VSIX")) | .conclusion' 2>/dev/null | grep -qE 'failure|cancelled'; then
+              echo "::error::The VSIX was not built."
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "::error::No VSIX after 9 minutes."
+          exit 1
       - uses: actions/download-artifact@v4
         with:
           name: vsix
-      - run: npm ci
-        working-directory: extension
-      - name: Unit tests (the engine through its loader)
+      - name: Unit tests (the engine from the VSIX build, through its loader)
+        # Once per platform: in its first share.
+        if: matrix.shard == '' || startsWith(matrix.shard, '1/')
         run: npm run test:unit
         working-directory: extension
       - name: Integration tests against the VSIX (Linux)
         if: runner.os == 'Linux'
         run: xvfb-run -a npm run test:integration -- --vsix ../dist/nandwright-*.vsix
         working-directory: extension
+        env:
+          NANDWRIGHT_TEST_SHARD: ${{ matrix.shard }}
       - name: Integration tests against the VSIX (Windows, macOS)
         if: runner.os != 'Linux'
         shell: bash
         run: npm run test:integration -- --vsix ../dist/nandwright-*.vsix
         working-directory: extension
+        env:
+          NANDWRIGHT_TEST_SHARD: ${{ matrix.shard }}
+      - name: Engine tests
+        if: steps.engine-start.outcome == 'success' && !cancelled()
+        timeout-minutes: 20
+        run: |
+          while [ ! -f "$RUNNER_TEMP/engine.exit" ]; do sleep 1; done
+          cat "$RUNNER_TEMP/engine.log"
+          exit "$(cat "$RUNNER_TEMP/engine.exit")"
+      - name: Remember that these passed
+        if: runner.os == 'macOS' && steps.passed.outputs.cache-hit != 'true'
+        shell: bash
+        run: echo passed > .engine-passed
+      - uses: actions/cache/save@v4
+        if: runner.os == 'macOS' && steps.passed.outputs.cache-hit != 'true'
+        with:
+          path: .engine-passed
+          key: ${{ steps.passed.outputs.cache-primary-key }}

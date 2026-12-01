@@ -1,10 +1,19 @@
 name: Release
 
-# Pushing a tag like v0.1.0 runs the whole CI workflow for that commit (the
-# engine and the extension on Linux, Windows and macOS) and, only if all of
-# it passes, attaches the VSIX those jobs built and tested to a GitHub
-# release. It then starts the Publish workflow for the tag, which puts that
-# same VSIX on the Marketplace.
+# Pushing a tag like v0.1.0 releases the commit once CI has passed for it
+# (the engine and the extension on Linux and Windows, and the VSIX build):
+# the VSIX those jobs built and tested is attached to a GitHub release, and
+# the Publish workflow is started for the tag, which puts that same VSIX on
+# the Marketplace.
+#
+# The tagged commit is normally on main, and the push to main has already
+# started CI for it; the release waits for that run and uses its VSIX rather
+# than testing the same commit twice. Only when there is no such run, or it
+# did not pass, does the release run CI itself.
+#
+# macOS is tested in main's run too, but a release does not wait for it:
+# GitHub's macOS runners can be queued for a long time. A macOS failure
+# still shows on main's run.
 
 on:
   push:
@@ -14,15 +23,77 @@ permissions:
   contents: read
 
 jobs:
+  # The CI run of the push to main for this commit, once it has passed.
+  tested:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&branch=main"
+          run=''
+          # The two pushes may arrive in either order: give main's run a moment to appear.
+          for _ in $(seq 1 10); do
+            run=$(gh api "$runs" -q '.workflow_runs[0].id // empty' 2>/dev/null || true)
+            [ -n "$run" ] && break
+            sleep 3
+          done
+          if [ -z "$run" ]; then
+            echo "No CI run of main for $GITHUB_SHA; running CI here."
+            exit 0
+          fi
+          # Every job of that run but macOS's.
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100&filter=latest"
+          for _ in $(seq 1 360); do
+            # A test job from an earlier attempt than the VSIX build (a rerun of
+            # the build alone) did not test that VSIX.
+            state=$(gh api "$jobs" -q '[.jobs[] | select(.name | test("macos") | not)]
+              | ([.[] | select(.name == "Build the VSIX") | .run_attempt] | max) as $built
+              | if any(.status == "completed" and .conclusion != "success") then "failed"
+                elif $built == null or any(.status != "completed") then "waiting"
+                elif any(.name | startswith("Test (")) | not then "waiting"
+                elif any((.name | startswith("Test (")) and .run_attempt < $built) then "failed"
+                else "passed" end' 2>/dev/null || echo waiting)
+            if [ "$state" = passed ] && ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
+                -q '.artifacts[] | select(.name == "vsix" and (.expired | not)) | .id' 2>/dev/null | grep -q .; then
+              echo "CI run $run passed, but its VSIX is gone; running CI here."
+              exit 0
+            fi
+            if [ "$state" = passed ]; then
+              echo "CI run $run passed for $GITHUB_SHA (macOS is not waited for)."
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$state" = failed ]; then
+              echo "CI run $run did not pass; running CI here."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "CI run $run did not finish in 30 minutes; running CI here."
+
   ci:
+    needs: tested
+    if: needs.tested.outputs.run == ''
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/ci.yml
+    with:
+      platforms: no-macos
 
   release:
-    needs: ci
+    needs: [tested, ci]
+    if: ${{ !cancelled() && needs.tested.result == 'success' && (needs.tested.outputs.run != '' || needs.ci.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      # To start the Publish workflow.
+      # To read the VSIX of main's CI run, and to start the Publish workflow.
       actions: write
     steps:
       - uses: actions/checkout@v4
@@ -32,6 +103,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: vsix
+          # From main's CI run when there is one (a token is needed to read
+          # another run); from this run's own CI otherwise.
+          run-id: ${{ needs.tested.outputs.run }}
+          github-token: ${{ needs.tested.outputs.run != '' && github.token || '' }}
       - name: Create the release
         run: gh release create "$GITHUB_REF_NAME" "dist/nandwright-${GITHUB_REF_NAME#v}.vsix" --title "Nandwright ${GITHUB_REF_NAME#v}" --notes-file CHANGELOG.md --verify-tag
         env:

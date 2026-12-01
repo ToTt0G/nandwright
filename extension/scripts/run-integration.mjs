@@ -105,6 +105,8 @@ try {
             NANDWRIGHT_TEST_REPORT: report,
             // Runs only the tests whose full title matches, e.g. NANDWRIGHT_TEST_GREP='circuit diagram'.
             NANDWRIGHT_TEST_GREP: process.env.NANDWRIGHT_TEST_GREP ?? '',
+            // Runs one share of the test groups, e.g. NANDWRIGHT_TEST_SHARD='1/2' (see the tests' index).
+            NANDWRIGHT_TEST_SHARD: process.env.NANDWRIGHT_TEST_SHARD ?? '',
         },
     });
 } catch (error) {

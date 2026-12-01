@@ -107,14 +107,19 @@ nothing a program does can make the emulator panic; they compare nothing with Ja
 ## 6. The extension itself
 
 - `cargo test --workspace`: the engine's own tests (no Java or course files needed), run in
-  CI natively on Linux, Windows and macOS.
+  CI natively on Linux, Windows and macOS. Sources that have passed with the same Rust
+  version on the same platform are not tested again.
 - `npm run test:unit`: the WebAssembly engine through the extension's loader, against real
   files, on all three platforms.
 - `npm run test:integration -- --vsix <file>`: the packaged VSIX installed into a real
   VS Code and driven through its API: editing features, the Testing view, the chip
   simulator, the CPU and VM emulator panel, Jack compilation, reference comparison and the
   script debugger (including pausing a step that never ends). CI builds one VSIX on Linux
-  and runs this suite against that same file on Linux, Windows and macOS.
+  and runs this suite against that same file on Linux, Windows and macOS, split into
+  shares that run side by side (`NANDWRIGHT_TEST_SHARD=1/3` runs the first of three).
+- macOS runs on every push to main, but a release waits only for Linux and Windows:
+  GitHub's macOS runners can be queued for a long time. A macOS failure shows on main's
+  CI run.
 
 ## What has not been checked
 

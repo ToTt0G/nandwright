@@ -1780,7 +1780,7 @@ describe('Nandwright', function () {
                             // never reply to chip.open
                         });`),
                     output,
-                    { callTimeoutMs: 80 },
+                    { callTimeoutMs: 300 },
                 );
                 const hungSessions = new ChipSessions(hungRuntime);
                 try {

@@ -41,12 +41,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag }}
+          sparse-checkout: extension
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: extension/package-lock.json
-      - run: npm ci
+      # CI keeps the node_modules of each lockfile; installing is the fallback.
+      - name: Dependencies
+        id: deps
+        run: echo "hash=$(node -p "const p = require('./extension/package.json'); JSON.stringify([p.dependencies, p.devDependencies, p.optionalDependencies, p.peerDependencies, p.overrides, p.engines])" | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+      - name: The node_modules of this lockfile
+        id: modules
+        uses: actions/cache/restore@v4
+        with:
+          path: extension/node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('extension/package-lock.json') }}-${{ steps.deps.outputs.hash }}
+      - if: steps.modules.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund
         working-directory: extension
       - name: Download the VSIX from the release
         run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "nandwright-${TAG#v}.vsix" --dir release
