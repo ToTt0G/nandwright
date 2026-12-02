@@ -5,7 +5,8 @@ use n2t_core::source::{LineIndex, Span};
 use n2t_core::tst::ast::Dialect;
 use n2t_simulator::runner::{Event, standard_machine};
 use n2t_simulator::{
-    Machine, Newline, Outcome, RunnerOptions, ScriptRunner, StartError, SuspendReason, VmMachine,
+    Machine, Newline, Outcome, RunnerOptions, ScriptRunner, SetupWrite, StartError, SuspendReason,
+    VmMachine,
 };
 use serde_json::{Value, json};
 
@@ -29,6 +30,23 @@ pub struct PromotedTest {
     /// from its sibling `.jack`).
     pub build_from_source: bool,
     pub prefer_sources: Vec<String>,
+    /// For a run that stopped before its first step (`stopBeforeStep`): the
+    /// script's path and the `set` commands it ran after its last `load`, so
+    /// `vm.reset` can set the program up the same way again.
+    pub setup: Option<ScriptSetup>,
+}
+
+/// The setup a test script gave its program before the first step.
+#[derive(Clone)]
+pub struct ScriptSetup {
+    pub script_path: String,
+    /// What its `set` commands wrote, one write per target.
+    pub writes: Vec<SetupWrite>,
+    /// The one-based script lines of the `set` commands that ran, each once,
+    /// in the order they first ran.
+    pub applied_lines: Vec<u32>,
+    /// The one-based script line of the command the run stopped before.
+    pub next_line: u32,
 }
 
 pub struct TestSession {
@@ -39,6 +57,7 @@ pub struct TestSession {
     reported_failures: usize,
     build_from_source: bool,
     prefer_sources: Vec<String>,
+    script_path: String,
 }
 
 impl TestSession {
@@ -47,7 +66,10 @@ impl TestSession {
     /// false), `preferSources` (default `[]`), `crlf`, `collectAll` (default
     /// true), `maxCommands`, `writeOutput` (default true; `false` keeps the
     /// `.out` file in memory) and `stopAtLine` (a one-based output line, as
-    /// the compare file numbers it, to suspend at with reason `targetLine`).
+    /// the compare file numbers it, to suspend at with reason `targetLine`)
+    /// and `stopBeforeStep` (default false: suspend once with reason `setup`
+    /// just before the first command that advances the machine, such as
+    /// `vmstep` or `ticktock`; a script without one ends with an error).
     pub fn open(host: &SharedHost, request: &Value) -> Result<Self, Failure> {
         let script_path = path::normalize(text(request, "path")?);
         let source = read_text(host.as_ref(), &script_path)
@@ -79,6 +101,7 @@ impl TestSession {
             stop_at_output_line: request["stopAtLine"]
                 .as_u64()
                 .and_then(|line| usize::try_from(line).ok()),
+            stop_before_step: request["stopBeforeStep"].as_bool().unwrap_or(false),
         };
         let lines = LineIndex::new(&source);
         let mut runner = ScriptRunner::new(
@@ -112,6 +135,7 @@ impl TestSession {
             reported_failures: 0,
             build_from_source,
             prefer_sources,
+            script_path,
         })
     }
 
@@ -257,6 +281,7 @@ impl TestSession {
                     SuspendReason::Breakpoint => "breakpoint",
                     SuspendReason::StepEnd => "step",
                     SuspendReason::TargetLine => "targetLine",
+                    SuspendReason::Setup => "setup",
                 });
                 status["at"] = self.range(span);
                 status["next"] = self.next_range();
@@ -330,6 +355,18 @@ impl TestSession {
         if let Some(message) = self.promotion_error() {
             return Err(message);
         }
+        let line = |span: Span| self.lines.position(span.start).line + 1;
+        let setup = self.runner.setup().map(|setup| ScriptSetup {
+            script_path: self.script_path.clone(),
+            writes: setup.writes.to_vec(),
+            applied_lines: {
+                // One entry per line, though a line may hold several `set`s.
+                let mut seen = std::collections::HashSet::new();
+                let lines = setup.applied.iter().map(|&span| line(span));
+                lines.filter(|&line| seen.insert(line)).collect()
+            },
+            next_line: line(setup.next),
+        });
         let script_range = self.range(self.runner.current_span());
         let loaded = self.loaded();
         Ok(PromotedTest {
@@ -339,6 +376,7 @@ impl TestSession {
             loaded,
             build_from_source: self.build_from_source,
             prefer_sources: self.prefer_sources,
+            setup,
         })
     }
 

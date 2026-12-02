@@ -77,6 +77,16 @@ pub enum PendingBuiltin {
 }
 
 impl PendingBuiltin {
+    /// The built-in that is waiting.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Sleep { .. } => "Sys.wait",
+            Self::ReadChar { .. } => "Keyboard.readChar",
+            Self::ReadLine { as_int: true, .. } => "Keyboard.readInt",
+            Self::ReadLine { as_int: false, .. } => "Keyboard.readLine",
+        }
+    }
+
     pub(crate) fn frame(&self) -> (u16, u16, u32) {
         match *self {
             Self::Sleep {

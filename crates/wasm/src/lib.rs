@@ -33,6 +33,7 @@ mod outputs;
 mod overlay;
 mod test;
 mod vmsession;
+mod vmview;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -319,6 +320,7 @@ impl Engine {
                 ignore_case,
                 promoted.build_from_source,
                 promoted.prefer_sources,
+                promoted.setup,
                 std::mem::take(vm),
             )?;
             let status = if session.is_halted() {

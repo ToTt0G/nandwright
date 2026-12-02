@@ -7,13 +7,16 @@
 
 use n2t_core::host::{HostError, SharedHost, path, read_text};
 use n2t_core::source::LineIndex;
+use n2t_simulator::Machine;
 use n2t_simulator::VmMachine;
 use n2t_simulator::machine::Files;
-use n2t_simulator::vm_machine::{jack_lines, vm_lines};
+use n2t_simulator::vm_machine::{VmLoadedFile, jack_lines, vm_lines};
 use n2t_vm::{Breakpoints, ParsedVm, Program, RunStatus, StepStatus, Vm};
 use serde_json::{Value, json};
 
 use crate::chip::parse_value;
+use crate::test::ScriptSetup;
+use crate::vmview::{self, ProgramFacts};
 use crate::{Failure, Reply, text};
 
 const DEFAULT_BUDGET: u64 = 100_000;
@@ -33,6 +36,27 @@ struct LoadedFile {
     vm_lines: Vec<String>,
     /// For a compiled Jack class: the zero-based Jack line of each VM line.
     jack_lines: Option<Vec<u32>>,
+    /// For a compiled Jack class: its Jack source.
+    jack_source: Option<String>,
+}
+
+impl From<VmLoadedFile> for LoadedFile {
+    fn from(f: VmLoadedFile) -> Self {
+        Self {
+            stem: f.stem,
+            source_path: f.source_path,
+            vm_lines: f.vm_lines,
+            jack_lines: f.jack_lines,
+            jack_source: f.jack_source,
+        }
+    }
+}
+
+fn facts(vm: &Vm, files: &[LoadedFile]) -> ProgramFacts {
+    ProgramFacts::new(
+        vm.program(),
+        files.iter().filter_map(|f| f.jack_source.as_deref()),
+    )
 }
 
 impl LoadedFile {
@@ -53,11 +77,18 @@ pub struct VmSession {
     /// source-building policy (`build_from_source`, `prefer_sources`) so a
     /// script that compiled a missing `.vm` from `.jack` can still reset.
     reload_from_test: Option<(bool, Vec<String>)>,
+    /// When promoted from a test run stopped before its first step: the
+    /// script's setup, which `vm.reset` applies again after reloading.
+    setup: Option<ScriptSetup>,
+    facts: ProgramFacts,
     vm: Box<Vm>,
     files: Vec<LoadedFile>,
     from_jack: bool,
     stopped: Option<String>,
     sent_screen: Option<u64>,
+    /// The key the student holds down on the panel (`key`; 0 for none):
+    /// what `vm.reset` puts back in the keyboard register.
+    held_key: u16,
 }
 
 /// What `open` loads for a path the student launched from.
@@ -193,6 +224,7 @@ fn load(
                 source_path: file.clone(),
                 vm_lines: vm_lines(&text),
                 jack_lines: None,
+                jack_source: None,
             });
             parsed.push(unit);
         }
@@ -241,6 +273,7 @@ fn load(
                     source_path: file.clone(),
                     vm_lines: vm_lines(vm_text),
                     jack_lines: Some(jack_lines(vm_text, &output.compiled.line_map)),
+                    jack_source: Some(text.clone()),
                 });
                 parsed.push(n2t_vm::parse(stem, vm_text));
             }
@@ -265,23 +298,29 @@ impl VmSession {
             target,
             ignore_case,
             reload_from_test: None,
+            setup: None,
+            facts: facts(&vm, &files),
             vm: Box::new(vm),
             files,
             from_jack,
             stopped: None,
             sent_screen: None,
+            held_key: 0,
         })
     }
 
     /// Carries on with the program a test script was running, as it stands.
     /// `fallback_target` is what `vm.reset` reloads if the machine does not
-    /// know what its script loaded.
+    /// know what its script loaded. `setup` is the script's setup when the run
+    /// stopped before its first step.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_machine(
         host: &SharedHost,
         fallback_target: String,
         ignore_case: bool,
         build_from_source: bool,
         prefer_sources: Vec<String>,
+        setup: Option<ScriptSetup>,
         machine: VmMachine,
     ) -> Result<Self, Failure> {
         let parts = machine
@@ -292,26 +331,20 @@ impl VmSession {
         } else {
             parts.target
         };
-        let files = parts
-            .files
-            .into_iter()
-            .map(|f| LoadedFile {
-                stem: f.stem,
-                source_path: f.source_path,
-                vm_lines: f.vm_lines,
-                jack_lines: f.jack_lines,
-            })
-            .collect();
+        let files: Vec<LoadedFile> = parts.files.into_iter().map(LoadedFile::from).collect();
         Ok(Self {
             host: host.clone(),
             target,
             ignore_case,
             reload_from_test: Some((build_from_source, prefer_sources)),
+            setup,
+            facts: facts(&parts.vm, &files),
             vm: parts.vm,
             files,
             from_jack: parts.from_jack,
             stopped: None,
             sent_screen: None,
+            held_key: 0,
         })
     }
 
@@ -463,8 +496,7 @@ impl VmSession {
             }
             "vm.reset" => {
                 // Read (and for Jack, compile) the program again.
-                let key = self.vm.key();
-                let (vm, files, from_jack) =
+                let (mut vm, files, from_jack) =
                     if let Some((build_from_source, prefer_sources)) = &self.reload_from_test {
                         let dir = if path::has_extension(&self.target, "vm") {
                             path::dir(&self.target)
@@ -480,29 +512,49 @@ impl VmSession {
                         };
                         let mut fresh = VmMachine::new();
                         fresh.load_path(&files_cfg, &self.target)?;
-                        let parts = fresh
+                        // The script's setup: what its `set` commands wrote,
+                        // at the addresses they wrote then.
+                        let writes = self.setup.iter().flat_map(|s| &s.writes);
+                        let mut words = Vec::new();
+                        for write in writes {
+                            let failed = |e: String| {
+                                format!(
+                                    "the test script's `set {}` no longer works: {e}",
+                                    write.variable
+                                )
+                            };
+                            match write.address {
+                                Some(address) => {
+                                    let value = write.value.constant_value().map_err(failed)?;
+                                    words.push((address, value as u16 as i16));
+                                }
+                                None => fresh
+                                    .write(&write.variable, &write.value)
+                                    .map_err(|e| failed(e.to_string()))?,
+                            }
+                        }
+                        let mut parts = fresh
                             .into_parts()
                             .ok_or("the program could not be reloaded")?;
-                        let loaded_files = parts
-                            .files
-                            .into_iter()
-                            .map(|f| LoadedFile {
-                                stem: f.stem,
-                                source_path: f.source_path,
-                                vm_lines: f.vm_lines,
-                                jack_lines: f.jack_lines,
-                            })
-                            .collect();
+                        for (address, word) in words {
+                            parts.vm.set_ram(address, word);
+                        }
+                        let loaded_files = parts.files.into_iter().map(LoadedFile::from).collect();
                         (*parts.vm, loaded_files, parts.from_jack)
                     } else {
                         load(&self.host, &self.target, self.ignore_case)?
                     };
+                // A key the student holds down wins; otherwise the keyboard
+                // keeps what the script's setup put there (or 0).
+                if self.held_key != 0 {
+                    vm.set_key(self.held_key);
+                }
+                self.facts = facts(&vm, &files);
                 *self.vm = vm;
                 self.files = files;
                 self.from_jack = from_jack;
                 self.stopped = None;
                 self.sent_screen = None;
-                self.vm.set_key(key);
                 status = "paused";
             }
             "vm.set" => {
@@ -512,6 +564,7 @@ impl VmSession {
             }
             "key" => {
                 let code = crate::key_code(request)?;
+                self.held_key = code;
                 self.vm.set_key(code);
                 return Ok(json!({ "accepted": true }));
             }
@@ -563,6 +616,17 @@ impl VmSession {
         self.vm.set_var(name, index, i64::from(value))
     }
 
+    /// The VM emulator's state for the panel. Besides registers, stack top,
+    /// call stack and the RAM window: `entry` (`sysinit`, `builtin` or
+    /// `fragment`), `segments` (each memory segment of the current function),
+    /// `globalStack` (the newest 512 words from 256 up to SP, cut into
+    /// `setup` / `argument` / `frame` / `local` / `working` regions),
+    /// `touches` and `explain` (the RAM the next command reads and writes,
+    /// and what it does in a sentence; see [`vmview`]), `setupScript` (the
+    /// test script whose setup `vm.reset` applies again, if any) and
+    /// `setupTrace` (`{applied, next}`: the one-based script lines of the
+    /// `set` commands that setup ran, each once in the order they first ran,
+    /// and of the command it stopped before; `null` without a setup).
     pub fn state(&mut self, status: &str, request: &Value) -> Value {
         let position = self
             .position()
@@ -575,9 +639,8 @@ impl VmSession {
                 .unwrap_or_default(),
             _ => String::new(),
         };
-        let frames: Vec<Value> = self
-            .vm
-            .call_stack()
+        let call_stack = self.vm.call_stack();
+        let frames: Vec<Value> = call_stack
             .iter()
             .rev()
             .map(|frame| {
@@ -589,8 +652,12 @@ impl VmSession {
                         (Some(file), Some(line)) => json!(file.source_line(line)),
                         _ => Value::Null,
                     },
-                    "locals": frame.locals,
-                    "arguments": frame.arguments,
+                    // At most 64 words each, like `segments`; the counts
+                    // say how many there are.
+                    "locals": frame.locals.iter().take(vmview::SEGMENT_SHOWN).collect::<Vec<_>>(),
+                    "arguments": frame.arguments.iter().take(vmview::SEGMENT_SHOWN).collect::<Vec<_>>(),
+                    "localCount": frame.local_count,
+                    "argumentCount": frame.argument_count,
                 })
             })
             .collect();
@@ -636,6 +703,7 @@ impl VmSession {
         if send_screen {
             self.sent_screen = Some(generation);
         }
+        let (touches, explain) = vmview::next_command(vm, &instruction);
         json!({
             "kind": "vm",
             "status": status,
@@ -659,6 +727,16 @@ impl VmSession {
             "key": vm.key(),
             "ram": memory,
             "screen": screen,
+            "entry": vmview::entry(vm.program()),
+            "segments": vmview::segments(vm, &self.facts, &call_stack),
+            "globalStack": vmview::global_stack(vm, &self.facts, &call_stack),
+            "touches": touches,
+            "explain": explain,
+            "setupScript": self.setup.as_ref().map(|s| s.script_path.clone()),
+            "setupTrace": self.setup.as_ref().map(|s| json!({
+                "applied": s.applied_lines,
+                "next": s.next_line,
+            })),
         })
     }
 }

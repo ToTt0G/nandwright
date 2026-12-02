@@ -64,6 +64,51 @@ pub struct CallFrame {
     pub argument_base: u16,
     pub locals: Vec<i16>,
     pub arguments: Vec<i16>,
+    /// Whether a `call` (or the built-in `Sys.init`) made this frame, so the
+    /// five saved words sit just below `local_base` and `arguments` holds
+    /// the call's arguments. `false` for a function the program entered
+    /// directly (a project 8 test that sets up the pointers and starts at
+    /// `function`): its argument count is unknown and `arguments` is empty.
+    pub called: bool,
+    /// `SP` when the frame's function started: where its locals and working
+    /// stack begin, even when `local_base` is not (a function entered directly
+    /// with `LCL` still 0).
+    pub entry_sp: u16,
+    /// `LCL` and `ARG` as the call (or the direct entry) set them. For the
+    /// active frame, [`CallFrame::local_base`] and
+    /// [`CallFrame::argument_base`] follow the registers (which a script or
+    /// the student may change); these keep where the frame was laid out.
+    pub frame_local_base: u16,
+    pub frame_argument_base: u16,
+    /// The function's local count and the call's argument count. `locals`
+    /// and `arguments` hold at most this many words (fewer at the end of RAM).
+    pub local_count: u16,
+    pub argument_count: u16,
+}
+
+/// A built-in OS function in the middle of a call: one waiting for a key or
+/// for time to pass ([`BuiltinFrame::waiting`]), or one that called the
+/// program's own `Memory.alloc`/`Memory.deAlloc` and waits for it to return.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinFrame {
+    /// Its name, such as `Keyboard.readChar`.
+    pub function: &'static str,
+    /// `LCL` and `ARG` the call set for it: its five saved words sit just
+    /// below `local_base`, its arguments from `argument_base` up to them.
+    pub local_base: u16,
+    pub argument_base: u16,
+    /// Whether it is the built-in the next step carries on with.
+    pub waiting: bool,
+}
+
+/// What a command at the PC reads or writes in a memory segment, as execution
+/// validates it ([`Vm::check_next`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentAccess {
+    /// A `push` reads, or a `pop` writes, this RAM word.
+    Ram(u16),
+    /// `push`/`pop pointer 2` or higher: the VM ignores the command.
+    Ignored,
 }
 
 /// A built-in OS function waiting for the program's own function it called
@@ -72,6 +117,7 @@ pub struct CallFrame {
 /// so a program's own `Memory.vm` serves them).
 #[derive(Debug, Clone, Copy)]
 struct BuiltinWait {
+    builtin: BuiltinOs,
     /// What the built-in does with the returned value.
     then: AfterCall,
     /// The built-in's own frame, to return from.
@@ -111,6 +157,8 @@ struct FrameRecord {
     argument_base: u16,
     n_locals: u16,
     n_args: u16,
+    called: bool,
+    entry_sp: u16,
 }
 
 /// The Hack VM Emulator: RAM, stack-machine CPU, and built-in Jack OS.
@@ -318,6 +366,8 @@ impl Vm {
             argument_base: 256,
             n_locals: 0,
             n_args: 0,
+            called: true,
+            entry_sp: 261,
         });
         self.boot_next = 0;
         self.boot_call_next();
@@ -391,6 +441,8 @@ impl Vm {
             argument_base: arg as u16,
             n_locals: info.n_locals,
             n_args,
+            called: true,
+            entry_sp: (base + 5) as u16,
         });
         self.pc = info.start_pc as usize;
     }
@@ -481,8 +533,9 @@ impl Vm {
         }
     }
 
+    /// The new SP of a push, or the error the push raises.
     #[inline]
-    fn push(&mut self, val: i16, pc: usize) -> Result<(), VmError> {
+    fn push_check(&self, pc: usize) -> Result<i16, VmError> {
         let sp = self.ram[0];
         let next = sp.wrapping_add(1);
         if !(STACK_MIN..=STACK_MAX).contains(&next) {
@@ -491,13 +544,12 @@ impl Vm {
                 location: self.format_location(pc),
             });
         }
-        self.ram[sp as usize] = val;
-        self.ram[0] = next;
-        Ok(())
+        Ok(next)
     }
 
+    /// The new SP of a pop, or the error the pop raises.
     #[inline]
-    fn pop(&mut self, pc: usize) -> Result<i16, VmError> {
+    fn pop_check(&self, pc: usize) -> Result<i16, VmError> {
         let sp = self.ram[0];
         let next = sp.wrapping_sub(1);
         if next < STACK_MIN {
@@ -512,8 +564,232 @@ impl Vm {
                 location: self.format_location(pc),
             });
         }
+        Ok(next)
+    }
+
+    /// The error an arithmetic command on `need` stack values raises, if any.
+    #[inline]
+    fn operands_check(&self, need: i16, pc: usize) -> Result<(), VmError> {
+        let sp = self.ram[0];
+        if sp < STACK_MIN + need {
+            return Err(VmError::StackUnderflow {
+                sp,
+                location: self.format_location(pc),
+            });
+        }
+        if sp > STACK_MAX + 1 {
+            return Err(VmError::StackOverflow {
+                sp,
+                location: self.format_location(pc),
+            });
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push(&mut self, val: i16, pc: usize) -> Result<(), VmError> {
+        let next = self.push_check(pc)?;
+        self.ram[self.ram[0] as usize] = val;
+        self.ram[0] = next;
+        Ok(())
+    }
+
+    #[inline]
+    fn pop(&mut self, pc: usize) -> Result<i16, VmError> {
+        let next = self.pop_check(pc)?;
         self.ram[0] = next;
         Ok(self.ram[next as usize])
+    }
+
+    /// For a `push` or `pop` of a memory segment (not `constant`): the RAM
+    /// word it reads or writes, after every check its execution makes (the
+    /// segment's range, the stack, and the value a `pop pointer` stores), or
+    /// the error it raises. `None` for any other command.
+    #[inline]
+    fn segment_access(&self, op: Op, pc: usize) -> Result<Option<SegmentAccess>, VmError> {
+        let out_of_space = |segment: &'static str, address: i32| VmError::OutOfSegmentSpace {
+            segment,
+            address,
+            location: self.format_location(pc),
+        };
+        let stack = i32::from(STACK_MIN)..=i32::from(STACK_MAX);
+        let ranged = |segment: &'static str,
+                      base: i16,
+                      idx: u16,
+                      range: std::ops::RangeInclusive<i32>|
+         -> Result<u16, VmError> {
+            let addr = i32::from(base) + i32::from(idx);
+            if range.contains(&addr) {
+                Ok(addr as u16)
+            } else {
+                Err(out_of_space(segment, addr))
+            }
+        };
+        let heap = i32::from(HEAP_START)..=i32::from(HEAP_END);
+        let that = i32::from(HEAP_START)..=i32::from(KEYBOARD_ADDR);
+        let (address, push) = match op {
+            Op::PushLocal(i) => (ranged("local", self.ram[1], i, stack)?, true),
+            Op::PopLocal(i) => (ranged("local", self.ram[1], i, stack)?, false),
+            Op::PushArgument(i) => (ranged("argument", self.ram[2], i, stack)?, true),
+            Op::PopArgument(i) => (ranged("argument", self.ram[2], i, stack)?, false),
+            Op::PushThis(i) => (ranged("this", self.ram[3], i, heap)?, true),
+            Op::PopThis(i) => (ranged("this", self.ram[3], i, heap)?, false),
+            Op::PushThat(i) => (ranged("that", self.ram[4], i, that)?, true),
+            Op::PopThat(i) => (ranged("that", self.ram[4], i, that)?, false),
+            Op::PushTemp(i) | Op::PopTemp(i) => {
+                if i > 7 {
+                    return Err(out_of_space("temp", i32::from(TEMP_BASE) + i32::from(i)));
+                }
+                (TEMP_BASE + i, matches!(op, Op::PushTemp(_)))
+            }
+            Op::PushStatic(a) | Op::PopStatic(a) => {
+                if a > crate::program::STATIC_MAX {
+                    return Err(out_of_space("static", i32::from(a)));
+                }
+                (a, matches!(op, Op::PushStatic(_)))
+            }
+            Op::PushPointer(i) | Op::PopPointer(i) => {
+                if i > 1 {
+                    return Ok(Some(SegmentAccess::Ignored));
+                }
+                (3 + i, matches!(op, Op::PushPointer(_)))
+            }
+            _ => return Ok(None),
+        };
+        if push {
+            self.push_check(pc)?;
+        } else {
+            let next = self.pop_check(pc)?;
+            let val = self.ram[next as usize];
+            let illegal = match op {
+                Op::PopPointer(0) => {
+                    val > 0 && !(HEAP_START as i16..=HEAP_END as i16).contains(&val)
+                }
+                Op::PopPointer(_) => {
+                    val != 0 && !(HEAP_START as i16..=KEYBOARD_ADDR as i16).contains(&val)
+                }
+                _ => false,
+            };
+            if illegal {
+                return Err(VmError::IllegalPointer {
+                    pointer: address - 3,
+                    value: val,
+                    location: self.format_location(pc),
+                });
+            }
+        }
+        Ok(Some(SegmentAccess::Ram(address)))
+    }
+
+    /// The error `function` raises, if any.
+    fn function_check(&self, func_id: u32, n_locals: u16, pc: usize) -> Result<(), VmError> {
+        let info = &self.program.functions[func_id as usize];
+        if let Some(msg) = &info.invalid_name_error {
+            return Err(VmError::InvalidFunctionName {
+                message: msg.clone(),
+                location: self.format_location(pc),
+            });
+        }
+        if n_locals > 0 {
+            let sp = i32::from(self.ram[0]);
+            let new_sp = sp + i32::from(n_locals);
+            if sp < i32::from(STACK_MIN) - 1 || new_sp > i32::from(STACK_MAX) {
+                return Err(VmError::StackOverflow {
+                    sp: self.ram[0],
+                    location: self.format_location(pc),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The error `call` raises before it calls, if any.
+    fn call_check(&self, target: CallTarget, n_args: u16, pc: usize) -> Result<(), VmError> {
+        if matches!(target, CallTarget::Unresolved) {
+            return Err(VmError::UnresolvedTarget {
+                kind: "call",
+                location: self.format_location(pc),
+            });
+        }
+        let sp = i32::from(self.ram[0]);
+        let new_sp = sp + 5;
+        if sp < i32::from(STACK_MIN) - 1 || new_sp > i32::from(STACK_MAX) {
+            return Err(VmError::StackOverflow {
+                sp: self.ram[0],
+                location: self.format_location(pc),
+            });
+        }
+        let new_arg = sp - i32::from(n_args);
+        if new_arg < 0 || new_arg >= RAM_LEN as i32 {
+            return Err(VmError::StackUnderflow {
+                sp: self.ram[0],
+                location: self.format_location(pc),
+            });
+        }
+        Ok(())
+    }
+
+    /// The error `return` raises before it jumps back, if any (not the
+    /// checks of the saved return address, which it reads from the frame).
+    fn return_check(&self, pc: usize) -> Result<(), VmError> {
+        let lcl = i32::from(self.ram[1]);
+        if lcl < 5 || lcl >= RAM_LEN as i32 {
+            return Err(VmError::IllegalReturnAddress {
+                address: self.ram[1],
+                location: self.format_location(pc),
+            });
+        }
+        self.pop_check(pc)?;
+        let arg = i32::from(self.ram[2]);
+        if arg < 0 || arg >= RAM_LEN as i32 {
+            return Err(VmError::OutOfSegmentSpace {
+                segment: "argument",
+                address: arg,
+                location: self.format_location(pc),
+            });
+        }
+        Ok(())
+    }
+
+    /// The memory-segment word the next command reads or writes
+    /// ([`SegmentAccess`]; `None` when it is no `push`/`pop` of a segment),
+    /// or the runtime error it will raise: the checks execution makes before
+    /// it changes anything (for `return`, all but those of the saved return
+    /// address). `Ok(None)`
+    /// as well when the next step is no command at the PC (halted, booting,
+    /// or a built-in still running).
+    pub fn check_next(&self) -> Result<Option<SegmentAccess>, VmError> {
+        if self.halted || self.boot_pending || self.os.pending.is_some() {
+            return Ok(None);
+        }
+        let pc = self.pc;
+        let Some(&op) = self.program.ops.get(pc) else {
+            return Ok(None);
+        };
+        match op {
+            Op::PushConstant(_) => self.push_check(pc).map(|_| None),
+            Op::Add | Op::Sub | Op::Eq | Op::Gt | Op::Lt | Op::And | Op::Or => {
+                self.operands_check(2, pc).map(|()| None)
+            }
+            Op::Neg | Op::Not => self.operands_check(1, pc).map(|()| None),
+            Op::Goto(target) | Op::IfGoto(target) if target == u32::MAX => {
+                Err(VmError::UnresolvedTarget {
+                    kind: if matches!(op, Op::Goto(_)) {
+                        "goto"
+                    } else {
+                        "if-goto"
+                    },
+                    location: self.format_location(pc),
+                })
+            }
+            Op::IfGoto(_) => self.pop_check(pc).map(|_| None),
+            Op::Function { func_id, n_locals } => {
+                self.function_check(func_id, n_locals, pc).map(|()| None)
+            }
+            Op::Call { target, n_args, .. } => self.call_check(target, n_args, pc).map(|()| None),
+            Op::Return => self.return_check(pc).map(|()| None),
+            _ => self.segment_access(op, pc),
+        }
     }
 
     #[inline]
@@ -529,235 +805,38 @@ impl Vm {
                     self.push(val, pc)?;
                     self.pc = meta.next_pc as usize;
                 }
-                Op::PushLocal(idx) => {
-                    let addr = i32::from(self.ram[1]) + i32::from(idx);
-                    if !(i32::from(STACK_MIN)..=i32::from(STACK_MAX)).contains(&addr) {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "local",
-                            address: addr,
-                            location: self.format_location(pc),
-                        });
-                    }
-                    self.push(self.ram[addr as usize], pc)?;
-                    self.pc = meta.next_pc as usize;
-                }
-                Op::PushArgument(idx) => {
-                    let addr = i32::from(self.ram[2]) + i32::from(idx);
-                    if !(i32::from(STACK_MIN)..=i32::from(STACK_MAX)).contains(&addr) {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "argument",
-                            address: addr,
-                            location: self.format_location(pc),
-                        });
-                    }
-                    self.push(self.ram[addr as usize], pc)?;
-                    self.pc = meta.next_pc as usize;
-                }
-                Op::PushThis(idx) => {
-                    let addr = i32::from(self.ram[3]) + i32::from(idx);
-                    if !(i32::from(HEAP_START)..=i32::from(HEAP_END)).contains(&addr) {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "this",
-                            address: addr,
-                            location: self.format_location(pc),
-                        });
-                    }
-                    self.push(self.ram[addr as usize], pc)?;
-                    self.pc = meta.next_pc as usize;
-                }
-                Op::PushThat(idx) => {
-                    let addr = i32::from(self.ram[4]) + i32::from(idx);
-                    if !(i32::from(HEAP_START)..=i32::from(KEYBOARD_ADDR)).contains(&addr) {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "that",
-                            address: addr,
-                            location: self.format_location(pc),
-                        });
-                    }
-                    self.push(self.ram[addr as usize], pc)?;
-                    self.pc = meta.next_pc as usize;
-                }
-                Op::PushTemp(idx) => {
-                    if idx > 7 {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "temp",
-                            address: i32::from(TEMP_BASE) + i32::from(idx),
-                            location: self.format_location(pc),
-                        });
-                    }
-                    self.push(self.ram[(TEMP_BASE + idx) as usize], pc)?;
-                    self.pc = meta.next_pc as usize;
-                }
-                Op::PushPointer(idx) => {
-                    if idx <= 1 {
-                        self.push(self.ram[(3 + idx) as usize], pc)?;
-                    }
+                Op::PushLocal(_)
+                | Op::PushArgument(_)
+                | Op::PushThis(_)
+                | Op::PushThat(_)
+                | Op::PushTemp(_)
+                | Op::PushPointer(_)
+                | Op::PushStatic(_) => {
                     // `pointer 2+` is silently ignored by the Java VM Emulator.
-                    self.pc = meta.next_pc as usize;
-                }
-                Op::PushStatic(addr) => {
-                    if addr > crate::program::STATIC_MAX {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "static",
-                            address: i32::from(addr),
-                            location: self.format_location(pc),
-                        });
-                    }
-                    self.push(self.ram[addr as usize], pc)?;
-                    self.pc = meta.next_pc as usize;
-                }
-
-                Op::PopLocal(idx) => {
-                    let addr = i32::from(self.ram[1]) + i32::from(idx);
-                    if !(i32::from(STACK_MIN)..=i32::from(STACK_MAX)).contains(&addr) {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "local",
-                            address: addr,
-                            location: self.format_location(pc),
-                        });
-                    }
-                    let val = self.pop(pc)?;
-                    self.ram[addr as usize] = val;
-                    self.pc = meta.next_pc as usize;
-                }
-                Op::PopArgument(idx) => {
-                    let addr = i32::from(self.ram[2]) + i32::from(idx);
-                    if !(i32::from(STACK_MIN)..=i32::from(STACK_MAX)).contains(&addr) {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "argument",
-                            address: addr,
-                            location: self.format_location(pc),
-                        });
-                    }
-                    let val = self.pop(pc)?;
-                    self.ram[addr as usize] = val;
-                    self.pc = meta.next_pc as usize;
-                }
-                Op::PopThis(idx) => {
-                    let addr = i32::from(self.ram[3]) + i32::from(idx);
-                    if !(i32::from(HEAP_START)..=i32::from(HEAP_END)).contains(&addr) {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "this",
-                            address: addr,
-                            location: self.format_location(pc),
-                        });
-                    }
-                    let val = self.pop(pc)?;
-                    self.ram[addr as usize] = val;
-                    self.pc = meta.next_pc as usize;
-                }
-                Op::PopThat(idx) => {
-                    let addr = i32::from(self.ram[4]) + i32::from(idx);
-                    if !(i32::from(HEAP_START)..=i32::from(KEYBOARD_ADDR)).contains(&addr) {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "that",
-                            address: addr,
-                            location: self.format_location(pc),
-                        });
-                    }
-                    let val = self.pop(pc)?;
-                    let a = addr as usize;
-                    self.ram[a] = val;
-                    if (SCREEN_START as usize..=SCREEN_END as usize).contains(&a) {
-                        self.mark_screen_dirty();
+                    if let Some(SegmentAccess::Ram(addr)) = self.segment_access(op, pc)? {
+                        self.push(self.ram[addr as usize], pc)?;
                     }
                     self.pc = meta.next_pc as usize;
                 }
-                Op::PopTemp(idx) => {
-                    if idx > 7 {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "temp",
-                            address: i32::from(TEMP_BASE) + i32::from(idx),
-                            location: self.format_location(pc),
-                        });
-                    }
-                    let val = self.pop(pc)?;
-                    self.ram[(TEMP_BASE + idx) as usize] = val;
-                    self.pc = meta.next_pc as usize;
-                }
-                Op::PopPointer(idx) => {
-                    if idx == 0 {
-                        let sp = self.ram[0];
-                        let next = sp.wrapping_sub(1);
-                        if next < STACK_MIN {
-                            return Err(VmError::StackUnderflow {
-                                sp,
-                                location: self.format_location(pc),
-                            });
-                        }
-                        if next > STACK_MAX {
-                            return Err(VmError::StackOverflow {
-                                sp,
-                                location: self.format_location(pc),
-                            });
-                        }
-                        let val = self.ram[next as usize];
-                        if val > 0 && !(HEAP_START as i16..=HEAP_END as i16).contains(&val) {
-                            return Err(VmError::IllegalPointer {
-                                pointer: 0,
-                                value: val,
-                                location: self.format_location(pc),
-                            });
-                        }
-                        self.ram[0] = next;
-                        self.ram[3] = val;
-                    } else if idx == 1 {
-                        let sp = self.ram[0];
-                        let next = sp.wrapping_sub(1);
-                        if next < STACK_MIN {
-                            return Err(VmError::StackUnderflow {
-                                sp,
-                                location: self.format_location(pc),
-                            });
-                        }
-                        if next > STACK_MAX {
-                            return Err(VmError::StackOverflow {
-                                sp,
-                                location: self.format_location(pc),
-                            });
-                        }
-                        let val = self.ram[next as usize];
-                        if val != 0 && !(HEAP_START as i16..=KEYBOARD_ADDR as i16).contains(&val) {
-                            return Err(VmError::IllegalPointer {
-                                pointer: 1,
-                                value: val,
-                                location: self.format_location(pc),
-                            });
-                        }
-                        self.ram[0] = next;
-                        self.ram[4] = val;
-                    }
+                Op::PopLocal(_)
+                | Op::PopArgument(_)
+                | Op::PopThis(_)
+                | Op::PopThat(_)
+                | Op::PopTemp(_)
+                | Op::PopPointer(_)
+                | Op::PopStatic(_) => {
                     // `pointer 2+` is silently ignored without popping (matches Java).
-                    self.pc = meta.next_pc as usize;
-                }
-                Op::PopStatic(addr) => {
-                    if addr > crate::program::STATIC_MAX {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "static",
-                            address: i32::from(addr),
-                            location: self.format_location(pc),
-                        });
+                    if let Some(SegmentAccess::Ram(addr)) = self.segment_access(op, pc)? {
+                        let val = self.pop(pc)?;
+                        self.set_ram(addr, val);
                     }
-                    let val = self.pop(pc)?;
-                    self.ram[addr as usize] = val;
                     self.pc = meta.next_pc as usize;
                 }
 
                 // ---- Arithmetic & Logic ----
                 Op::Add | Op::Sub | Op::Eq | Op::Gt | Op::Lt | Op::And | Op::Or => {
+                    self.operands_check(2, pc)?;
                     let sp = self.ram[0];
-                    if sp < STACK_MIN + 2 {
-                        return Err(VmError::StackUnderflow {
-                            sp,
-                            location: self.format_location(pc),
-                        });
-                    }
-                    if sp > STACK_MAX + 1 {
-                        return Err(VmError::StackOverflow {
-                            sp,
-                            location: self.format_location(pc),
-                        });
-                    }
                     let top = (sp - 1) as usize;
                     let x = self.ram[top - 1];
                     let y = self.ram[top];
@@ -794,19 +873,8 @@ impl Vm {
                     self.pc = meta.next_pc as usize;
                 }
                 Op::Neg | Op::Not => {
+                    self.operands_check(1, pc)?;
                     let sp = self.ram[0];
-                    if sp < STACK_MIN + 1 {
-                        return Err(VmError::StackUnderflow {
-                            sp,
-                            location: self.format_location(pc),
-                        });
-                    }
-                    if sp > STACK_MAX + 1 {
-                        return Err(VmError::StackOverflow {
-                            sp,
-                            location: self.format_location(pc),
-                        });
-                    }
                     let top = (sp - 1) as usize;
                     self.ram[top] = match op {
                         Op::Neg => self.ram[top].wrapping_neg(),
@@ -846,22 +914,12 @@ impl Vm {
 
                 // ---- Functions ----
                 Op::Function { func_id, n_locals } => {
+                    let entry_sp = self.ram[0];
+                    self.function_check(func_id, n_locals, pc)?;
                     let info = &self.program.functions[func_id as usize];
-                    if let Some(msg) = &info.invalid_name_error {
-                        return Err(VmError::InvalidFunctionName {
-                            message: msg.clone(),
-                            location: self.format_location(pc),
-                        });
-                    }
                     if n_locals > 0 {
                         let sp = i32::from(self.ram[0]);
                         let new_sp = sp + i32::from(n_locals);
-                        if sp < i32::from(STACK_MIN) - 1 || new_sp > i32::from(STACK_MAX) {
-                            return Err(VmError::StackOverflow {
-                                sp: self.ram[0],
-                                location: self.format_location(pc),
-                            });
-                        }
                         let start = sp as usize;
                         let end = new_sp as usize;
                         self.ram[start..end].fill(0);
@@ -880,6 +938,8 @@ impl Vm {
                             argument_base: self.ram[2].max(0) as u16,
                             n_locals,
                             n_args: 0,
+                            called: false,
+                            entry_sp: entry_sp.max(0) as u16,
                         });
                     } else if let Some(top) = self.call_frames.last_mut() {
                         top.n_locals = n_locals;
@@ -891,27 +951,10 @@ impl Vm {
                     n_args,
                     return_pc,
                 } => {
-                    if matches!(target, CallTarget::Unresolved) {
-                        return Err(VmError::UnresolvedTarget {
-                            kind: "call",
-                            location: self.format_location(pc),
-                        });
-                    }
+                    self.call_check(target, n_args, pc)?;
                     let sp = i32::from(self.ram[0]);
                     let new_sp = sp + 5;
-                    if sp < i32::from(STACK_MIN) - 1 || new_sp > i32::from(STACK_MAX) {
-                        return Err(VmError::StackOverflow {
-                            sp: self.ram[0],
-                            location: self.format_location(pc),
-                        });
-                    }
                     let new_arg = sp - i32::from(n_args);
-                    if new_arg < 0 || new_arg >= RAM_LEN as i32 {
-                        return Err(VmError::StackUnderflow {
-                            sp: self.ram[0],
-                            location: self.format_location(pc),
-                        });
-                    }
                     let base = sp as usize;
                     self.ram[base] = return_pc as i16;
                     self.ram[base + 1] = self.ram[1]; // saved LCL
@@ -942,6 +985,8 @@ impl Vm {
                                 argument_base: new_arg as u16,
                                 n_locals: info.n_locals,
                                 n_args,
+                                called: true,
+                                entry_sp: new_sp as u16,
                             });
                             self.pc = target_pc as usize;
                         }
@@ -969,6 +1014,7 @@ impl Vm {
                                 self.ram[lcl] = value;
                                 self.ram[0] = (lcl + 1) as i16;
                                 self.builtin_waits.push(BuiltinWait {
+                                    builtin,
                                     then,
                                     frame_lcl: new_sp as u16,
                                     frame_arg: new_arg as u16,
@@ -1032,13 +1078,8 @@ impl Vm {
                     }
                 }
                 Op::Return => {
+                    self.return_check(pc)?;
                     let lcl = i32::from(self.ram[1]);
-                    if lcl < 5 || lcl >= RAM_LEN as i32 {
-                        return Err(VmError::IllegalReturnAddress {
-                            address: self.ram[1],
-                            location: self.format_location(pc),
-                        });
-                    }
                     let lcl_u = lcl as usize;
                     let ret_addr = self.ram[lcl_u - 5];
                     let saved_lcl = self.ram[lcl_u - 4];
@@ -1048,13 +1089,6 @@ impl Vm {
 
                     let retval = self.pop(pc)?;
                     let arg = i32::from(self.ram[2]);
-                    if arg < 0 || arg >= RAM_LEN as i32 {
-                        return Err(VmError::OutOfSegmentSpace {
-                            segment: "argument",
-                            address: arg,
-                            location: self.format_location(pc),
-                        });
-                    }
                     self.set_ram(arg as u16, retval);
                     self.ram[4] = saved_that;
                     self.ram[3] = saved_this;
@@ -1297,6 +1331,44 @@ impl Vm {
         Some(&self.ram[start..end])
     }
 
+    /// Whether the next step is the built-in `Sys.init` starting the program
+    /// (not the command at [`Vm::pc`]).
+    pub fn boot_pending(&self) -> bool {
+        self.boot_pending
+    }
+
+    /// Whether a built-in OS function is still running (waiting for a key or
+    /// for time to pass): the next step carries on with it.
+    pub fn builtin_running(&self) -> bool {
+        self.os.pending.is_some()
+    }
+
+    /// The built-in OS functions in the middle of a call, oldest first: those
+    /// that called the program's own memory functions, then the one waiting
+    /// for a key or for time to pass, if any.
+    pub fn builtin_frames(&self) -> Vec<BuiltinFrame> {
+        let mut frames: Vec<BuiltinFrame> = self
+            .builtin_waits
+            .iter()
+            .map(|wait| BuiltinFrame {
+                function: wait.builtin.name(),
+                local_base: wait.frame_lcl,
+                argument_base: wait.frame_arg,
+                waiting: false,
+            })
+            .collect();
+        if let Some(pending) = &self.os.pending {
+            let (local_base, argument_base, _) = pending.frame();
+            frames.push(BuiltinFrame {
+                function: pending.name(),
+                local_base,
+                argument_base,
+                waiting: true,
+            });
+        }
+        frames
+    }
+
     pub fn current_function(&self) -> &str {
         &self.current_function
     }
@@ -1374,6 +1446,12 @@ impl Vm {
                     argument_base,
                     locals: self.ram[locals_start..locals_end].to_vec(),
                     arguments: self.ram[args_start..args_end].to_vec(),
+                    called: f.called,
+                    entry_sp: f.entry_sp,
+                    frame_local_base: f.local_base,
+                    frame_argument_base: f.argument_base,
+                    local_count: f.n_locals,
+                    argument_count: f.n_args,
                 }
             })
             .collect()
@@ -1483,6 +1561,28 @@ impl Vm {
             (_, Some(i)) => Err(format!("Unknown variable: {name}[{i}]")),
             (_, None) => Err(format!("Unknown variable: {name}")),
         }
+    }
+
+    /// The RAM address [`Vm::set_var`] writes for `name`/`index` now (`sp`
+    /// is `RAM[0]`, `local[2]` is `LCL + 2`), or `None` when the variable
+    /// is no RAM word (`line`) or the index is out of range.
+    pub fn script_address(&self, name: &str, index: Option<i64>) -> Option<u16> {
+        let (base, i) = match (name, index) {
+            ("sp", None) => (0, 0),
+            ("local", None) => (1, 0),
+            ("argument", None) => (2, 0),
+            ("this", None) => (3, 0),
+            ("that", None) => (4, 0),
+            ("RAM", Some(i)) => (0, i),
+            ("local", Some(i)) => (i64::from(self.ram[1]), i),
+            ("argument", Some(i)) => (i64::from(self.ram[2]), i),
+            ("this", Some(i)) => (i64::from(self.ram[3]), i),
+            ("that", Some(i)) => (i64::from(self.ram[4]), i),
+            ("temp", Some(i)) => (i64::from(TEMP_BASE), i),
+            _ => return None,
+        };
+        let address = base.saturating_add(i);
+        (i >= 0 && (0..RAM_LEN as i64).contains(&address)).then_some(address as u16)
     }
 
     fn read_script_ram(&self, name: &str, idx: i64, addr: i64) -> Result<i64, String> {

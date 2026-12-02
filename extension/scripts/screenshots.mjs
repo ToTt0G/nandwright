@@ -400,6 +400,70 @@ const scenes = {
         await pause(500);
     },
 
+    // A VM program without Sys.init on the VM emulator: its test script set up
+    // memory, and the stack, segments and frames show what each command does.
+    async vm() {
+        const folder = join(workspace, 'vm-demo');
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(
+            join(folder, 'Double.vm'),
+            [
+                '// Doubles 21 by calling Double.twice, then waits.',
+                'push constant 21',
+                'call Double.twice 1',
+                'pop temp 0',
+                'label END',
+                'goto END',
+                'function Double.twice 1',
+                'push argument 0',
+                'push argument 0',
+                'add',
+                'pop local 0',
+                'push local 0',
+                'return',
+                '',
+            ].join('\n'),
+        );
+        writeFileSync(
+            join(folder, 'DoubleVME.tst'),
+            ['load Double.vm,', '', 'set sp 256, set local 300, set argument 400,', 'set this 3000, set that 3010;', '', 'repeat 12 {', '    vmstep;', '}', ''].join('\n'),
+        );
+        await pause(1000);
+        await command('hideSidebar');
+        await openFile('vm-demo/Double.vm');
+        await command('runProgram');
+        await pause(3500);
+        const frame = await panelFrame('.vm-views');
+        for (let i = 0; i < 5; i++) {
+            await frame.getByRole('button', { name: 'Step', exact: true }).click();
+            await pause(400);
+        }
+        await frame.locator('.call-toggle').first().click();
+        await pause(800);
+        await shot('vm-emulator');
+        // The Global Stack and the registers, further down the same panel.
+        await frame.locator('.global-section h2').hover();
+        await frame.locator('.global-section').scrollIntoViewIfNeeded();
+        await pause(600);
+        await shot('vm-global-stack');
+    },
+
+    // The lecture's first stumble: a fragment run with no setup, at `pop local 0`.
+    async vmUnset() {
+        const folder = join(workspace, 'vm-unset');
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, 'Store.vm'), ['// Stores 7 in local 0.', 'push constant 7', 'pop local 0', ''].join('\n'));
+        await pause(1000);
+        await command('hideSidebar');
+        await openFile('vm-unset/Store.vm');
+        await command('runProgram');
+        await pause(3500);
+        const frame = await panelFrame('.vm-views');
+        await frame.getByRole('button', { name: 'Step', exact: true }).click();
+        await pause(1200);
+        await shot('vm-unset');
+    },
+
     // Diagnostics and hover while editing.
     async editing() {
         await openFile('Parity4.hdl');

@@ -91,6 +91,14 @@ pub struct RunnerOptions {
     /// the count of lines produced so far. The run stops there even if an
     /// earlier line already failed.
     pub stop_at_output_line: Option<usize>,
+    /// Suspend with [`SuspendReason::Setup`] once, just before the first
+    /// command that advances the machine (`eval`, `tick`, `tock`,
+    /// `ticktock`, `vmstep`): the machine then stands as the script's setup
+    /// left it (`load`, `ROM32K load`, `set`, …). What the `set` commands run
+    /// since the last `load` wrote is kept ([`ScriptRunner::setup`]) so a
+    /// front-end can apply it again after reloading the program. A script
+    /// that ends without such a command fails with an error that says so.
+    pub stop_before_step: bool,
 }
 
 /// An error that stops a run.
@@ -119,6 +127,9 @@ pub enum SuspendReason {
     Budget,
     /// The output line of [`RunnerOptions::stop_at_output_line`] was produced.
     TargetLine,
+    /// The next command is the first that advances the machine
+    /// ([`RunnerOptions::stop_before_step`]); it has not run yet.
+    Setup,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,6 +317,93 @@ pub struct ScriptRunner {
     last_output_line: Option<usize>,
     /// The command that produced the line the run stopped at.
     target_span: Option<Span>,
+    /// What the `set` commands run since the last `load` wrote, while
+    /// [`RunnerOptions::stop_before_step`] has not stopped yet.
+    setup: SetupRecord,
+    /// Where the run stopped before its first step, once it has.
+    setup_stop: Option<Span>,
+}
+
+/// Most different targets a script's setup may write before its first step
+/// ([`RunnerOptions::stop_before_step`]).
+pub const MAX_SETUP_WRITES: usize = 10_000;
+
+/// One target the script's setup wrote, with the last value it wrote there.
+#[derive(Debug, Clone)]
+pub struct SetupWrite {
+    pub variable: Variable,
+    pub value: IntegerLiteral,
+    /// The RAM word the write went to, when the machine names one
+    /// ([`Machine::write_address`]): `set local[2] 7` writes where `local`
+    /// pointed at that moment, so it is applied again at this address.
+    pub address: Option<u16>,
+}
+
+/// What a script did before its first step ([`ScriptRunner::setup`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Setup<'a> {
+    /// One write per target, in the order each target was first written,
+    /// holding the last value written there. Writes to different targets
+    /// do not affect each other, so applying these gives the same machine.
+    pub writes: &'a [SetupWrite],
+    /// The `set` statements that ran, each once, in the order they first ran.
+    pub applied: &'a [Span],
+    /// The command the run stopped before.
+    pub next: Span,
+}
+
+#[derive(Debug, Default)]
+struct SetupRecord {
+    writes: Vec<SetupWrite>,
+    /// Index into `writes` by target.
+    by_target: std::collections::HashMap<SetupTarget, usize>,
+    applied: Vec<Span>,
+    applied_seen: std::collections::HashSet<Span>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SetupTarget {
+    Ram(u16),
+    Named(String),
+}
+
+impl SetupRecord {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn record(
+        &mut self,
+        variable: &Variable,
+        value: &IntegerLiteral,
+        address: Option<u16>,
+        span: Span,
+    ) -> Result<(), String> {
+        if self.applied_seen.insert(span) {
+            self.applied.push(span);
+        }
+        let target = match address {
+            Some(address) => SetupTarget::Ram(address),
+            None => SetupTarget::Named(variable.to_string()),
+        };
+        if let Some(&i) = self.by_target.get(&target) {
+            self.writes[i].value = value.clone();
+            return Ok(());
+        }
+        if self.writes.len() >= MAX_SETUP_WRITES {
+            return Err(format!(
+                "the script sets more than {MAX_SETUP_WRITES} different values before its first \
+                 `vmstep`, `tick`, `tock`, `ticktock` or `eval`; that is too many to keep for a reset"
+            ));
+        }
+        self.by_target.insert(target, self.writes.len());
+        self.writes.push(SetupWrite {
+            variable: variable.clone(),
+            value: value.clone(),
+            address,
+        });
+        Ok(())
+    }
 }
 
 impl ScriptRunner {
@@ -363,6 +461,8 @@ impl ScriptRunner {
             produced_lines: 0,
             last_output_line: None,
             target_span: None,
+            setup: SetupRecord::default(),
+            setup_stop: None,
         })
     }
 
@@ -460,6 +560,17 @@ impl ScriptRunner {
     /// [`RunnerOptions::stop_at_output_line`], once the run has reached it.
     pub fn target_span(&self) -> Option<Span> {
         self.target_span
+    }
+
+    /// What the script's `set` commands did after its last `load` and before
+    /// the stop of [`RunnerOptions::stop_before_step`]; `None` until the run
+    /// has stopped there.
+    pub fn setup(&self) -> Option<Setup<'_>> {
+        self.setup_stop.map(|next| Setup {
+            writes: &self.setup.writes,
+            applied: &self.setup.applied,
+            next,
+        })
     }
 
     /// The span of the command that will execute next, if the script has not
@@ -662,6 +773,16 @@ impl ScriptRunner {
                     span: simple.span,
                 };
             }
+            if self.options.stop_before_step
+                && self.setup_stop.is_none()
+                && advances_machine(&simple.command)
+            {
+                self.setup_stop = Some(simple.span);
+                return Outcome::Suspended {
+                    reason: SuspendReason::Setup,
+                    span: simple.span,
+                };
+            }
             executed += 1;
 
             self.current_span = simple.span;
@@ -839,6 +960,14 @@ impl ScriptRunner {
     }
 
     fn complete(&mut self) -> Outcome {
+        if self.options.stop_before_step && self.setup_stop.is_none() {
+            return Outcome::FailedError(RunError {
+                message: "the script never runs the program: it has no `vmstep`, `tick`, `tock`, \
+                          `ticktock` or `eval` command to stop before"
+                    .to_string(),
+                span: None,
+            });
+        }
         if let Some((mismatch, span)) = &self.first_failure {
             return Outcome::FailedComparison {
                 mismatch: mismatch.clone(),
@@ -875,6 +1004,7 @@ impl ScriptRunner {
                 }
                 loaded?;
                 self.breakpoints.clear();
+                self.setup.clear();
             }
             Command::OutputFile(file) => self.output_file(file)?,
             Command::CompareTo(file) => {
@@ -931,7 +1061,21 @@ impl ScriptRunner {
                 }
                 result?;
             }
-            Command::Set { variable, value } => self.machine.write(variable, value)?,
+            Command::Set { variable, value } => {
+                let recording = self.options.stop_before_step && self.setup_stop.is_none();
+                // Where it writes, resolved before the write changes a pointer.
+                let address = if recording {
+                    self.machine.write_address(variable)
+                } else {
+                    None
+                };
+                self.machine.write(variable, value)?;
+                if recording {
+                    self.setup
+                        .record(variable, value, address, statement.span)
+                        .map_err(|message| error(message, span))?;
+                }
+            }
             Command::Eval
             | Command::Tick
             | Command::Tock
@@ -1130,6 +1274,15 @@ fn breakpoint_matches(current: &Value, value: &Scalar) -> Result<bool, String> {
         }
         _ => Err("the breakpoint value's type does not match the variable (`time` is text)".into()),
     }
+}
+
+/// Whether a command moves the machine on, rather than setting it up. A
+/// built-in method (`ROM32K load Prog.hack`) loads a program: setup.
+fn advances_machine(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Eval | Command::Tick | Command::Tock | Command::TickTock | Command::VmStep
+    )
 }
 
 /// Summarises why a chip failed to load, with locations.

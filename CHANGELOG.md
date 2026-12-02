@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.0
+
+- **The VM emulator runs project 7 and 8 fragments the way their test scripts do**: a `.vm`
+  program without `Sys.init` (`BasicTest.vm`, `SimpleFunction.vm`, …) now runs the setup of
+  its `…VME.tst` (`set sp 256`, `set local 300`, …) before your first step. Nandwright picks
+  the matching script or asks for one, remembers the choice per program, and shows it under
+  **Setup** at the top of the panel, with the script itself in a collapsible **Test script**
+  pane. Before, these programs ran with every pointer but `SP` at 0. When nothing set
+  memory up, a banner explains it as soon as a command uses a pointer that is still 0, such
+  as `LCL`.
+- **See what each VM command does**:
+  - **Next** explains the next command in plain words, the cells it will read and write are
+    marked, and the cells and registers the last step changed are highlighted.
+  - The **Stack** shows the working stack as boxes, and the **Call Stack** is clickable (jump
+    to a function's line) and expandable (its arguments and locals).
+  - Cards for `static`, `local`, `argument`, `this`, `that`, `pointer` and `temp` show each
+    segment's cells, with the Jack variable names for Jack programs.
+  - A **Global Stack** beside RAM bands the stack into each call's arguments, saved frame
+    (return address, saved `LCL`, `ARG`, `THIS`, `THAT`), locals and working stack, with
+    `SP`, `LCL` and `ARG` marked.
+
 ## 0.7.3
 
 - **The book's folders 06, 07 and 08 hand in as KTH EP121U projects 5, 6 and 7**: a student

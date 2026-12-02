@@ -22,7 +22,7 @@ pub use cpu_machine::CpuMachine;
 pub use machine::{HardwareMachine, Machine, Observed, Role};
 pub use primitives::{BuiltinRegistry, Primitive};
 pub use runner::{
-    Event, Failure, Newline, Outcome, RunError, RunnerOptions, ScriptRunner, StartError,
-    SuspendReason,
+    Event, Failure, Newline, Outcome, RunError, RunnerOptions, ScriptRunner, Setup, SetupWrite,
+    StartError, SuspendReason,
 };
 pub use vm_machine::VmMachine;

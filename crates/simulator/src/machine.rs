@@ -121,6 +121,12 @@ pub trait Machine {
 
     fn write(&mut self, variable: &Variable, value: &IntegerLiteral) -> Result<(), RunError>;
 
+    /// The memory word `write(variable, …)` would change now, for a machine
+    /// whose variables name memory through pointers (the VM's `local[2]`).
+    fn write_address(&self, _variable: &Variable) -> Option<u16> {
+        None
+    }
+
     /// The values worth showing a student when something goes wrong: for a
     /// chip, every pin including the internal ones.
     fn observe(&self) -> Vec<Observed>;

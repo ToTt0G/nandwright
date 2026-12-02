@@ -111,7 +111,8 @@ export type TestOutcome =
  */
 export interface TestStatus {
     state: 'suspended' | 'finished';
-    reason?: 'budget' | 'pause' | 'breakpoint' | 'step' | 'targetLine';
+    /** `setup`: a `test.open` with `stopBeforeStep` stopped before the script's first machine-advancing command. */
+    reason?: 'budget' | 'pause' | 'breakpoint' | 'step' | 'targetLine' | 'setup';
     at?: Range;
     next?: Range | null;
     outcome?: TestOutcome;
@@ -319,9 +320,122 @@ export interface MachineState {
     /** VM only: whether the program was compiled from Jack sources. */
     fromJack?: boolean;
     /** VM only: the active calls, innermost first. */
-    callStack?: { function: string; file: string | null; line: number | null; locals: number[]; arguments: number[] }[];
+    /** `locals` and `arguments` hold at most 64 values; `localCount` and `argumentCount` are the full counts. */
+    callStack?: { function: string; file: string | null; line: number | null; locals: number[]; arguments: number[]; localCount?: number; argumentCount?: number }[];
     /** VM only: the top of the stack, newest first. */
     stack?: number[];
+    /**
+     * VM only: how the program starts. `sysinit`: its own `Sys.init`;
+     * `builtin`: no `Sys.init`, but a `Main.main` the emulator calls;
+     * `fragment`: neither (a project 7/8 test program that a script sets up).
+     */
+    entry?: 'sysinit' | 'builtin' | 'fragment';
+    /** VM only: the virtual memory segments of the current function. */
+    segments?: VmSegments;
+    /** VM only: RAM[start..sp-1], the frames of every active call. */
+    globalStack?: GlobalStack;
+    /** VM only: the RAM cells the next command reads and writes. */
+    touches?: VmTouches | null;
+    /** VM only: what the next command does, in plain words. */
+    explain?: string;
+    /** VM only: the test script whose setup commands were applied, if any. */
+    setupScript?: string | null;
+    /** VM only: which lines of the setup script ran (absent from older engines; null without a setup). */
+    setupTrace?: SetupTrace | null;
+}
+
+/** The commands a setup script ran before its first machine-advancing command. */
+export interface SetupTrace {
+    /** 1-based script lines of the `set` commands that ran. */
+    applied: number[];
+    /** 1-based script line of the command the run stopped before. */
+    next: number | null;
+}
+
+/** One virtual segment: the RAM cells from `base`, and their names when the source knows them (Jack). */
+export interface VmSegment {
+    base: number;
+    /** The first cells, at most 64 of them. */
+    values: number[];
+    /** The segment's full length, when it has more cells than `values` holds. */
+    length?: number;
+    names?: (string | null)[];
+}
+
+export interface VmSegments {
+    local: VmSegment;
+    argument: VmSegment;
+    this: VmSegment;
+    that: VmSegment;
+    pointer: VmSegment;
+    temp: VmSegment;
+    /** The static variables of the current function's file (`file` is its stem, as `Main`). */
+    static: (VmSegment & { file: string }) | null;
+    /** Whose segments these are, and the built-in it is waiting in, if any (absent from older engines). */
+    frame?: { function: string | null; builtin: string | null };
+}
+
+export type GlobalStackRegionKind = 'setup' | 'argument' | 'frame' | 'local' | 'working';
+
+export interface GlobalStackRegion {
+    kind: GlobalStackRegionKind;
+    start: number;
+    length: number;
+    function: string | null;
+    /** One label per cell, when the cells have names (the saved frame: return address, LCL, …). */
+    labels?: string[];
+    /** The segment index of the first cell shown, when the region was clipped at `start`. */
+    offset?: number;
+}
+
+export interface GlobalStack {
+    /** The first address shown: 256, or later when the stack is too deep to send whole. */
+    start: number;
+    sp: number;
+    /** Cells between 256 and `start` were left out. */
+    truncated: boolean;
+    /** RAM[start..sp-1]. */
+    values: number[];
+    regions: GlobalStackRegion[];
+    /** SP points outside the stack: `values` holds what could be shown, not RAM[start..sp-1]. */
+    spInvalid?: boolean;
+}
+
+export type VmTouchKind = 'push' | 'pop' | 'arith' | 'call' | 'function' | 'return' | 'jump';
+
+export interface VmTouches {
+    reads: number[];
+    writes: number[];
+    /** What the next command is (absent from older engines). */
+    kind?: VmTouchKind | null;
+    segment: string | null;
+    index: number | null;
+}
+
+/** How a VM program without a bootstrap had its memory set up, as the computer panel shows it. */
+export interface VmSetup {
+    /** The program has no `Sys.init`/`Main.main`, so a test script can set up its memory. */
+    fragment: boolean;
+    /** The script applied (or being applied), or null for none. */
+    script: string | null;
+    /** Scripts that load the program, best first. */
+    candidates: ScriptChoice[];
+    /** What the applied script sets, e.g. "sets SP, LCL and ARG". */
+    detail: string | null;
+    /** A notice to show: why the setup failed, or that one was chosen without asking. */
+    notice: string | null;
+    /** The notice explains a failure. */
+    failed: boolean;
+    /** The applied script's lines: what each applied `set` did, and where the steps start. */
+    scriptLines?: SetupLine[];
+}
+
+export interface SetupLine {
+    text: string;
+    /** For a `set` the setup ran: what it did, e.g. `LCL = 300`. */
+    applied: string | null;
+    /** The first machine-advancing command: where the student's steps begin. */
+    next: boolean;
 }
 
 export interface MachineRunRequest {

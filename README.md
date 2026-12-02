@@ -123,6 +123,19 @@ The [`examples`](examples) folder of this repository has more: chips, assembly p
 - **Run Program** runs a `.asm` or `.hack` file on the Hack computer, and a `.vm` file or a
   Jack program on the VM emulator, with the **screen**, the **keyboard**, registers, the
   stack, the call stack and memory. Run, pause, step, choose the speed.
+- The VM emulator shows what each VM command does: the **Stack** as boxes, the **Call
+  Stack** (click a function to jump to its line, expand it for its arguments and locals),
+  the segments `local`, `argument`, `this`, `that`, `pointer`, `temp` and `static` (with
+  your variable names for Jack programs), and a **Global Stack** beside RAM, banded into each
+  call's arguments, saved frame, locals and working stack, with `SP`, `LCL` and `ARG`
+  marked. **Next** explains the next command in plain words, the cells it will read or
+  write are marked, and the cells the last step changed are highlighted.
+- A `.vm` program without `Sys.init` (project 7's `BasicTest.vm`, project 8's
+  `SimpleFunction.vm`, …) needs its test script to set up memory first. Nandwright picks the
+  matching `…VME.tst` (or asks), runs its `set sp 256`, `set local 300`, … before your first
+  step, and remembers the choice per program; change it under **Setup** at the top of the
+  panel, and read the script in the collapsible **Test script** pane. With no setup, a banner
+  says so as soon as a command uses a pointer that is still 0, such as `LCL`.
 - Switch to another `.asm`, `.hack`, `.vm` or `.jack` tab to load it in the same panel. The
   previous program stops and the new program starts paused. Turn off
   `nandwright.simulator.followEditor` to keep individual panels fixed to their files.
@@ -148,6 +161,8 @@ The [`examples`](examples) folder of this repository has more: chips, assembly p
 ![A Hack assembly program on the CPU emulator: screen, registers and memory](docs/images/hack-computer.png)
 
 ![A Jack program running on the VM emulator with the Hack screen, call stack and registers](docs/images/jack-program.png)
+
+![A .vm program without Sys.init on the VM emulator after its test script's setup: the next command explained, the stack, the expanded call stack and the segments](docs/images/vm-emulator.png)
 
 ### Check your own assembler, translator and compiler
 
@@ -264,7 +279,7 @@ Presets for other courses are welcome as contributions: see `extension/src/prese
 | 1 Boolean logic, 2 Arithmetic, 3 Memory, 5 Computer | Chips in HDL | Simulates them, runs the test scripts, shows failing rows with internal pins, interactive simulator with clock, live circuit diagrams with drill-down |
 | 4 Machine language | Hack assembly | Runs CPU Emulator test scripts directly from `.asm` (even when the script loads `.hack`) without writing `.hack` files; shows expected `.cmp` output and pass/fail marks in the Hack computer panel; runs programs with screen and keyboard; assembles to `.hack` |
 | 6 Assembler | An assembler | Compares your `.hack` with the reference; runs it on the Hack computer |
-| 7, 8 VM translator | A VM-to-Hack translator | Runs the course's CPU Emulator scripts on your `.asm`; runs the `…VME.tst` scripts and any `.vm` program on the VM emulator |
+| 7, 8 VM translator | A VM-to-Hack translator | Runs the course's CPU Emulator scripts on your `.asm`; runs the `…VME.tst` scripts and any `.vm` program on the VM emulator, setting up memory from the test script for programs without `Sys.init` and showing the stack, frames and segments each command touches |
 | 9 High-level language | Jack programs | Compiles and runs them with the built-in OS; breakpoints and stepping by Jack line |
 | 10 Syntax analyzer | A tokenizer and parser | Compares your `.xml` with the reference token list and parse tree |
 | 11 Compiler | A Jack compiler | Compares your `.vm` with the reference; runs your `.vm` on the VM emulator |

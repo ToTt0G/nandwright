@@ -10,13 +10,16 @@ import * as path from 'node:path';
 /** Whether file names on this platform ignore case unless a volume says otherwise. */
 const PLATFORM_IGNORES_CASE = process.platform === 'win32' || process.platform === 'darwin';
 
+const SEPARATES_WITH_BACKSLASH = process.platform === 'win32';
+
 /**
  * A path in a form that is equal for two spellings of the same file on its
  * volume (`c:\x` and `C:/x` on Windows; `demo.asm` and `Demo.asm` on a
  * case-insensitive macOS/Linux volume), and different for distinct files.
  */
 export function pathKey(file: string, ignoreCase?: boolean): string {
-    const normalized = path.normalize(file).replace(/\\/g, '/');
+    // Only Windows separates folders with `\`; elsewhere it is part of a file name.
+    const normalized = SEPARATES_WITH_BACKSLASH ? path.normalize(file).replace(/\\/g, '/') : path.normalize(file);
     const fold = ignoreCase ?? ignoresCase(file);
     return fold ? normalized.toLowerCase() : normalized;
 }

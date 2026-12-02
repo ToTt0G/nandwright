@@ -352,7 +352,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Nandwr
     const sessions = new ChipSessions(runtime, { generation: () => generation, log: (line) => output.appendLine(line) });
     const chips = new ChipPanels(context.extensionUri, sessions, tests);
     const circuits = new CircuitPanels(context.extensionUri, sessions, context.workspaceState, output);
-    const computers = new ComputerPanels(context.extensionUri, runtime, tests);
+    const computers = new ComputerPanels(context.extensionUri, runtime, tests, context.workspaceState);
     const outputs = new Outputs(runtime);
     const progress = new Progress(tests);
     registerDebugger(context, runtime);

@@ -27,6 +27,9 @@ pub struct VmLoadedFile {
     pub vm_lines: Vec<String>,
     /// For a compiled Jack class: the zero-based Jack line of each VM line.
     pub jack_lines: Option<Vec<u32>>,
+    /// For a compiled Jack class: the Jack source it was compiled from (the
+    /// editor's buffer if there was one), e.g. to name its variables.
+    pub jack_source: Option<String>,
 }
 
 impl VmLoadedFile {
@@ -37,6 +40,7 @@ impl VmLoadedFile {
             built_from_source: false,
             vm_lines: vm_lines(vm_text),
             jack_lines: None,
+            jack_source: None,
         }
     }
 }
@@ -203,6 +207,7 @@ impl VmMachine {
                 built_from_source: true,
                 vm_lines: vm_lines(vm_text),
                 jack_lines: Some(jack_lines(vm_text, &output.compiled.line_map)),
+                jack_source: Some(text),
             };
             compiled.push((file, vm_text.clone()));
         }
@@ -483,6 +488,11 @@ impl Machine for VmMachine {
         };
         vm.set_var(&name, index, number)
             .map_err(|message| error(vm_message(&message, variable), variable.span))
+    }
+
+    fn write_address(&self, variable: &Variable) -> Option<u16> {
+        let index = index_of(variable).ok()?;
+        self.vm()?.script_address(&variable.name.name, index)
     }
 
     fn observe(&self) -> Vec<Observed> {

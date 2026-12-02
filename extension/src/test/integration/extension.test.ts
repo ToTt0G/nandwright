@@ -2633,6 +2633,292 @@ describe('Nandwright', function () {
             computer.panel.dispose();
         });
 
+        it('sets up a VM program without Sys.init from its VME script, keeps it on reset, and remembers the choice', async function () {
+            this.timeout(60_000);
+            const nandwright = await api();
+            const dir = file('vmsetup').fsPath;
+            const bootDir = file('vmsetup-boot').fsPath;
+            fs.mkdirSync(dir, { recursive: true });
+            fs.mkdirSync(bootDir, { recursive: true });
+            const write = (folder: string, name: string, lines: string[]) => fs.writeFileSync(path.join(folder, name), `${lines.join('\n')}\n`);
+            write(dir, 'Frag.vm', ['// Adds local 0 and argument 1 into this 2.', 'push local 0', 'push argument 1', 'add', 'pop this 2']);
+            write(dir, 'FragVME.tst', [
+                'load Frag.vm,',
+                'output-file FragVME.out,',
+                'compare-to FragVME.cmp,',
+                'output-list RAM[0]%D2.6.2;',
+                '',
+                'set sp 256, set local 300, set argument 400,',
+                'set this 3000, set that 3010,',
+                'set RAM[300] 5, set RAM[401] 7;',
+                '',
+                'repeat 4 {',
+                '    vmstep;',
+                '}',
+                'output;',
+            ]);
+            write(dir, 'FragVME.cmp', ['|  RAM[0]  |', '|     256  |']);
+            write(bootDir, 'Sys.vm', ['function Sys.init 0', 'label END', 'goto END']);
+            const frag = vscode.Uri.file(path.join(dir, 'Frag.vm'));
+            const vme = path.join(dir, 'FragVME.tst');
+            const register = (computer: { snapshot(): { state: { registers: { name: string; value: number | null }[] } | null } }, name: string) =>
+                computer.snapshot().state?.registers.find((r) => r.name === name)?.value;
+            let computer: Awaited<ReturnType<typeof nandwright.computers.open>> | undefined;
+            try {
+                // One script loads it: applied without asking.
+                computer = await nandwright.computers.open(frag);
+                const first = computer.snapshot();
+                assert.equal(first.problem, null);
+                assert.equal(first.setup?.fragment, true);
+                assert.ok(first.setup?.script && samePath(first.setup.script, vme), `setup script: ${first.setup?.script}`);
+                assert.equal(first.setup?.failed, false, first.setup?.notice ?? '');
+                assert.equal(first.state?.entry, 'fragment');
+                assert.ok(first.state?.setupScript && samePath(first.state.setupScript, vme));
+                assert.equal(register(computer, 'LCL'), 300);
+                assert.equal(register(computer, 'ARG'), 400);
+                assert.equal(first.state?.steps, 0);
+                assert.match(first.setup?.notice ?? '', /FragVME\.tst set up memory/);
+                assert.equal(first.setup?.detail, 'sets SP, LCL, ARG, THIS, THAT and RAM[300, 401]');
+                assert.equal(first.setup?.scriptLines?.find((line) => line.applied)?.applied, 'SP = 256, LCL = 300, ARG = 400');
+                assert.ok(first.state?.segments, 'the engine reports segments');
+                assert.deepEqual(first.state?.segments?.local.values.slice(0, 1), [5]);
+                assert.ok(first.state?.explain, 'the engine explains the next command');
+
+                for (let i = 0; i < 4; i++) {
+                    await computer.simulate({ type: 'step' });
+                }
+                await computer.simulate({ type: 'memory', start: 3000 });
+                assert.equal(computer.snapshot().state?.ram?.values[2], 12, 'pop this 2 wrote 5 + 7 to RAM[3002]');
+
+                // Reset loads the program again with the same setup.
+                await computer.simulate({ type: 'reset' });
+                assert.equal(computer.snapshot().state?.steps, 0);
+                assert.equal(register(computer, 'LCL'), 300);
+                assert.ok(computer.snapshot().setup?.script && samePath(computer.snapshot().setup!.script!, vme));
+
+                // A second script: the student picks no setup, and it is remembered.
+                write(dir, 'FragOther.tst', ['load Frag.vm;', 'set sp 256, set local 500;', 'vmstep;']);
+                await computer.simulate({ type: 'reset' });
+                const candidates = computer.snapshot().setup?.candidates.map((c) => c.name);
+                assert.deepEqual(candidates, ['FragVME.tst', 'FragOther.tst']);
+                await computer.simulate({ type: 'setup', script: path.join(dir, 'FragOther.tst') });
+                assert.equal(register(computer, 'LCL'), 500);
+                await computer.simulate({ type: 'setup', script: null });
+                assert.equal(computer.snapshot().setup?.script, null);
+                assert.equal(computer.snapshot().problem, null);
+                assert.equal(register(computer, 'LCL'), 0);
+                assert.equal(register(computer, 'SP'), 256);
+                computer.panel.dispose();
+                // Two candidates now, but the choice is remembered: no question.
+                computer = await nandwright.computers.open(frag);
+                assert.equal(computer.snapshot().setup?.script, null);
+                assert.equal(register(computer, 'LCL'), 0);
+                // A script that never steps: a clear notice, and the program runs without it.
+                write(dir, 'FragNoStep.tst', ['load Frag.vm;', 'set sp 256;']);
+                await computer.simulate({ type: 'reset' });
+                await computer.simulate({ type: 'setup', script: path.join(dir, 'FragNoStep.tst') });
+                assert.equal(computer.snapshot().setup?.failed, true);
+                assert.match(computer.snapshot().setup?.notice ?? '', /FragNoStep\.tst could not set up memory/);
+                assert.equal(computer.snapshot().problem, null);
+                assert.equal(computer.snapshot().state?.steps, 0);
+                await computer.simulate({ type: 'setup', script: null });
+                computer.panel.dispose();
+
+                // A program with Sys.init never asks.
+                computer = await nandwright.computers.open(vscode.Uri.file(path.join(bootDir, 'Sys.vm')));
+                assert.equal(computer.snapshot().setup, null);
+                assert.equal(computer.snapshot().problem, null);
+            } finally {
+                computer?.panel.dispose();
+                fs.rmSync(dir, { recursive: true, force: true });
+                fs.rmSync(bootDir, { recursive: true, force: true });
+            }
+        });
+
+        it('refuses a setup that loads another program, drops the setup once Sys.init appears, and runs a setup test with its own comparison', async function () {
+            this.timeout(60_000);
+            const nandwright = await api();
+            const dir = file('vmsetup-review').fsPath;
+            fs.mkdirSync(dir, { recursive: true });
+            const write = (name: string, lines: string[]) => fs.writeFileSync(path.join(dir, name), `${lines.join('\n')}\n`);
+            write('Frag.vm', ['push local 0', 'push argument 1', 'add', 'pop this 2']);
+            write('Other.vm', ['push constant 1', 'pop local 0']);
+            write('FragVME.tst', ['load Frag.vm,', 'output-file FragVME.out,', 'compare-to FragVME.cmp,', 'output-list RAM[0]%D2.6.2;', 'set sp 256, set local 300, set argument 400,', 'set this 3000, set that 3010;', 'repeat 4 { vmstep; }', 'output;']);
+            write('FragVME.cmp', ['|  RAM[0]  |', '|     256  |']);
+            const frag = vscode.Uri.file(path.join(dir, 'Frag.vm'));
+            const register = (computer: { snapshot(): { state: { registers: { name: string; value: number | null }[] } | null } }, name: string) =>
+                computer.snapshot().state?.registers.find((r) => r.name === name)?.value;
+            let computer: Awaited<ReturnType<typeof nandwright.computers.open>> | undefined;
+            const runtime = (await api()).runtime as unknown as { close(session: number): void };
+            const close = runtime.close;
+            const closed: number[] = [];
+            runtime.close = function (this: unknown, session: number) {
+                closed.push(session);
+                return close.call(this, session);
+            };
+            try {
+                // One candidate when it opens: applied without asking.
+                computer = await nandwright.computers.open(frag);
+                // Loads the program, then another one: its machine runs Other.vm.
+                write('FragSwap.tst', ['load Frag.vm,', 'set sp 256,', 'load Other.vm,', 'set local 300;', 'vmstep;']);
+                await computer.simulate({ type: 'reset' });
+                await computer.simulate({ type: 'setup', script: path.join(dir, 'FragVME.tst') });
+                assert.equal(computer.snapshot().setup?.failed, false, computer.snapshot().setup?.notice ?? '');
+                assert.equal(register(computer, 'LCL'), 300);
+
+                // Finding 1: the promoted session ran Other.vm, so it is refused and closed.
+                closed.length = 0;
+                await computer.simulate({ type: 'setup', script: path.join(dir, 'FragSwap.tst') });
+                const refused = computer.snapshot();
+                assert.equal(refused.setup?.failed, true, JSON.stringify({ setup: refused.setup, file: refused.state?.file, problem: refused.problem }));
+                assert.match(refused.setup?.notice ?? '', /FragSwap\.tst could not set up memory: it loads another program \(Other\.vm\)/);
+                assert.ok(refused.state?.file && samePath(refused.state.file, frag.fsPath), `runs ${refused.state?.file}`);
+                assert.equal(register(computer, 'LCL'), 0, 'the program runs without the refused setup');
+                assert.ok(closed.length >= 2, `the refused promoted session and the replaced one are closed: ${closed.join(', ')}`);
+
+                // Finding 3: a message path is matched to a candidate, never used as given.
+                await computer.simulate({ type: 'setup', script: path.join(dir, '..', 'vmsetup-review', 'FragVME.tst') });
+                assert.equal(computer.snapshot().setup?.script, path.join(dir, 'FragVME.tst'));
+                await computer.simulate({ type: 'setup', script: path.join(dir, 'Frag.vm') });
+                assert.equal(computer.snapshot().setup?.script, path.join(dir, 'FragVME.tst'), 'not a candidate: ignored');
+
+                // Finding 13: Run test on the setup script shows its own comparison.
+                await computer.simulate({ type: 'runTest', script: path.join(dir, 'FragVME.tst') });
+                assert.equal(computer.snapshot().expected?.name, 'FragVME.cmp');
+                const ranTest = computer.snapshot().test?.scriptPath;
+                assert.ok(ranTest && samePath(ranTest, path.join(dir, 'FragVME.tst')), `test of ${ranTest}`);
+
+                // Finding 1: adding Sys.init ends the setup on the next reset.
+                write('Frag.vm', ['function Sys.init 0', 'push constant 1', 'label END', 'goto END']);
+                await computer.simulate({ type: 'reset' });
+                assert.equal(computer.snapshot().setup, null);
+                assert.equal(computer.snapshot().state?.entry, 'sysinit');
+                assert.equal(computer.snapshot().problem, null);
+            } finally {
+                runtime.close = close;
+                await (computer as unknown as { memento?: vscode.Memento } | undefined)?.memento?.update('nandwright.vmSetup', undefined);
+                computer?.panel.dispose();
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+        });
+
+        it('a setup run superseded by a program switch writes nothing into the new program', async function () {
+            this.timeout(60_000);
+            const nandwright = await api();
+            const dir = file('vmsetup-switch').fsPath;
+            fs.mkdirSync(dir, { recursive: true });
+            const write = (name: string, lines: string[]) => fs.writeFileSync(path.join(dir, name), `${lines.join('\n')}\n`);
+            write('Frag.vm', ['push local 0', 'pop this 0']);
+            write('FragVME.tst', ['load Frag.vm;', 'set sp 256, set local 300;', 'vmstep;']);
+            write('Next.vm', ['push argument 0', 'pop that 0']);
+            write('NextVME.tst', ['load Next.vm;', 'set sp 256, set argument 400;', 'vmstep;']);
+            const frag = vscode.Uri.file(path.join(dir, 'Frag.vm'));
+            const next = vscode.Uri.file(path.join(dir, 'Next.vm'));
+            type Gate = { opened: Promise<void>; release: () => void; reached: Promise<void>; arrive: () => void };
+            const gate = (): Gate => {
+                let release!: () => void;
+                let arrive!: () => void;
+                return { opened: new Promise<void>((r) => (release = r)), release: () => release(), reached: new Promise<void>((r) => (arrive = r)), arrive: () => arrive() };
+            };
+            let computer: Awaited<ReturnType<typeof nandwright.computers.open>> | undefined;
+            const internals = () => computer as unknown as { memento: vscode.Memento; runtime: { tryCall: (request: Record<string, unknown>) => Promise<unknown> } };
+            let restoreCall: (() => void) | undefined;
+            try {
+                computer = await nandwright.computers.open(frag);
+                const memento = internals().memento;
+                // A second candidate after the first one was taken without asking.
+                write('FragB.tst', ['load Frag.vm;', 'set sp 256, set local 500;', 'vmstep;']);
+                await computer.simulate({ type: 'reset' });
+
+                // Persistence held open while the panel switches to another program.
+                const held = gate();
+                internals().memento = {
+                    keys: () => memento.keys(),
+                    get: ((k: string, d?: unknown) => memento.get(k, d)) as vscode.Memento['get'],
+                    update: async (k: string, v: unknown) => {
+                        held.arrive();
+                        await held.opened;
+                        return memento.update(k, v);
+                    },
+                };
+                const picked = computer.simulate({ type: 'setup', script: path.join(dir, 'FragB.tst') });
+                await held.reached;
+                const switched = computer.showProgram(next);
+                held.release();
+                await picked;
+                await switched;
+                await computer.settled();
+                internals().memento = memento;
+                let now = computer.snapshot();
+                assert.ok(now.state?.file && samePath(now.state.file, next.fsPath), `runs ${now.state?.file}`);
+                assert.ok(now.setup?.script && samePath(now.setup.script, path.join(dir, 'NextVME.tst')), `Next.vm keeps its own setup: ${now.setup?.script}`);
+                assert.equal(now.state?.registers.find((r) => r.name === 'ARG')?.value, 400);
+                const remembered = memento.get<Record<string, string | null>>('nandwright.vmSetup') ?? {};
+                assert.ok(Object.entries(remembered).some(([program, script]) => samePath(program, frag.fsPath) && script && samePath(script, path.join(dir, 'FragB.tst'))), 'the choice is remembered for Frag.vm');
+                assert.ok(!Object.entries(remembered).some(([program, script]) => samePath(program, next.fsPath) && script && /Frag/.test(script)), 'and not for Next.vm');
+
+                // Promotion held open while the panel switches back.
+                const promote = gate();
+                const runtime = internals().runtime;
+                const tryCall = runtime.tryCall;
+                restoreCall = () => (runtime.tryCall = tryCall);
+                runtime.tryCall = async function (this: unknown, request: Record<string, unknown>) {
+                    if (request.op === 'test.promote' && typeof request.path === 'string' && samePath(request.path, next.fsPath)) {
+                        promote.arrive();
+                        await promote.opened;
+                    }
+                    return tryCall.call(this, request);
+                };
+                const reset = computer.simulate({ type: 'reset' });
+                await promote.reached;
+                const back = computer.showProgram(frag);
+                promote.release();
+                await reset;
+                await back;
+                await computer.settled();
+                restoreCall();
+                restoreCall = undefined;
+                now = computer.snapshot();
+                assert.ok(now.state?.file && samePath(now.state.file, frag.fsPath), `runs ${now.state?.file}`);
+                assert.ok(now.setup?.script && samePath(now.setup.script, path.join(dir, 'FragB.tst')), `Frag.vm has its remembered setup: ${now.setup?.script}`);
+                assert.equal(now.state?.registers.find((r) => r.name === 'LCL')?.value, 500);
+            } finally {
+                restoreCall?.();
+                await (computer as unknown as { memento?: vscode.Memento } | undefined)?.memento?.update('nandwright.vmSetup', undefined);
+                computer?.panel.dispose();
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+        });
+
+        it('opening a call stack frame does not retarget a Follow Editor panel', async function () {
+            this.timeout(60_000);
+            const nandwright = await api();
+            const dir = file('vmsetup-calls').fsPath;
+            fs.mkdirSync(dir, { recursive: true });
+            const write = (name: string, lines: string[]) => fs.writeFileSync(path.join(dir, name), `${lines.join('\n')}\n`);
+            write('Sys.vm', ['function Sys.init 0', 'call Main.run 0', 'label END', 'goto END']);
+            write('Main.vm', ['function Main.run 0', 'push constant 7', 'return']);
+            const sys = vscode.Uri.file(path.join(dir, 'Sys.vm'));
+            let computer: Awaited<ReturnType<typeof nandwright.computers.open>> | undefined;
+            try {
+                computer = await nandwright.computers.open(sys);
+                for (let i = 0; i < 4 && computer.snapshot().state?.function !== 'Main.run'; i++) {
+                    await computer.simulate({ type: 'step' });
+                }
+                const frame = computer.snapshot().state?.callStack?.[0];
+                assert.equal(frame?.function, 'Main.run');
+                await computer.simulate({ type: 'openSource', file: frame!.file!, line: frame!.line });
+                await new Promise((resolve) => setTimeout(resolve, 300));
+                await computer.settled();
+                assert.ok(samePath(vscode.window.activeTextEditor!.document.uri.fsPath, path.join(dir, 'Main.vm')));
+                assert.ok(samePath(computer.uri.fsPath, sys.fsPath), `the panel still runs ${computer.uri.fsPath}`);
+                assert.equal(computer.snapshot().state?.function, 'Main.run');
+            } finally {
+                computer?.panel.dispose();
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+        });
+
         it("compares a student's own tool output with the reference", async () => {
             const nandwright = await api();
             // As if the student's assembler had written Countdown.hack with one wrong word.

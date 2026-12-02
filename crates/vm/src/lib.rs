@@ -19,4 +19,4 @@ pub use error::{RunStatus, StepStatus, VmError};
 pub use os::memory::{HEAP_END, HEAP_START, KEYBOARD_ADDR, RAM_LEN, SCREEN_END, SCREEN_START};
 pub use parse::{ArithOp, Command, CommandKind, Name, ParsedVm, Segment, parse};
 pub use program::{BuiltinOs, CallTarget, EntryPoint, FileInfo, FunctionInfo, Op, Program};
-pub use vm::{Breakpoints, CallFrame, Vm};
+pub use vm::{Breakpoints, BuiltinFrame, CallFrame, SegmentAccess, Vm};

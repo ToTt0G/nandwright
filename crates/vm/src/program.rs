@@ -255,7 +255,8 @@ pub enum Op {
     PushThat(u16),
     PushTemp(u16),
     PushPointer(u16),
-    /// Absolute RAM address for `static` (`static_base + index`), or `u16::MAX` on overflow.
+    /// Absolute RAM address for `static` (`static_base + index`, at most `u16::MAX`);
+    /// past `STATIC_MAX` it fails at runtime.
     PushStatic(u16),
 
     PopLocal(u16),
@@ -264,7 +265,8 @@ pub enum Op {
     PopThat(u16),
     PopTemp(u16),
     PopPointer(u16),
-    /// Absolute RAM address for `static` (`static_base + index`), or `u16::MAX` on overflow.
+    /// Absolute RAM address for `static` (`static_base + index`, at most `u16::MAX`);
+    /// past `STATIC_MAX` it fails at runtime.
     PopStatic(u16),
 
     Add,
@@ -615,12 +617,10 @@ impl Program {
                         Segment::Temp => Op::PushTemp(*index),
                         Segment::Pointer => Op::PushPointer(*index),
                         Segment::Static => {
+                            // Past `STATIC_MAX` it fails at runtime, naming
+                            // the address it would have used.
                             let addr = u32::from(static_base) + u32::from(*index);
-                            if addr <= u32::from(STATIC_MAX) {
-                                Op::PushStatic(addr as u16)
-                            } else {
-                                Op::PushStatic(u16::MAX)
-                            }
+                            Op::PushStatic(addr.min(u32::from(u16::MAX)) as u16)
                         }
                     },
                     CommandKind::Pop { segment, index, .. } => match segment {
@@ -632,12 +632,10 @@ impl Program {
                         Segment::Temp => Op::PopTemp(*index),
                         Segment::Pointer => Op::PopPointer(*index),
                         Segment::Static => {
+                            // Past `STATIC_MAX` it fails at runtime, naming
+                            // the address it would have used.
                             let addr = u32::from(static_base) + u32::from(*index);
-                            if addr <= u32::from(STATIC_MAX) {
-                                Op::PopStatic(addr as u16)
-                            } else {
-                                Op::PopStatic(u16::MAX)
-                            }
+                            Op::PopStatic(addr.min(u32::from(u16::MAX)) as u16)
                         }
                     },
                     CommandKind::Arithmetic(a) => match a {
@@ -779,6 +777,16 @@ impl Program {
             },
             diagnostics,
         )
+    }
+
+    /// The linked commands, indexed by PC.
+    pub fn ops(&self) -> &[Op] {
+        &self.ops
+    }
+
+    /// Where each command of [`Program::ops`] comes from.
+    pub fn meta(&self) -> &[OpMeta] {
+        &self.meta
     }
 
     pub fn files(&self) -> &[FileInfo] {
